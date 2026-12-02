@@ -1,28 +1,38 @@
--- Eze Hub | Volleyball (VB) | v1.3.0
--- v1.2.0 hardening + smarter targeting + better contact timing:
---   * Targeting scans the WHOLE enemy court, predicts defender movement, and always takes
---     the deepest spot that no defender can reach (corner > end line > sideline > open court).
---   * Landing margin auto-tunes from the game's own "in/out" point events.
---   * Peak anticipation swings slightly BEFORE the closeness peak (latency compensation),
---     with a readout that tells you whether your last swing was early, late or on peak.
+-- Eze Hub | Volleyball (VB) | v2.0.0  -- ONE BUTTON: Auto Spike
+--
+-- With Auto Spike ON it does everything:
+--   * swings the instant the game says the contact is ideal (green cross / reticleIdeal)
+--   * never does an underhand serve
+--   * auto-tosses the serve ball after 2s, so you only have to jump
+--   * silently aims every spike / jump serve at the spot FARTHEST from the defenders that is
+--     also hard to reach (deep, wide, away from where they are heading)
+--
+-- Fixed vs v1.x: the remote hook no longer runs Instance methods inside the __namecall hook
+-- (that clobbers the namecall method and can break the aimed FireServer). The target is now
+-- computed outside the hook and only READ inside it. Also: side detection from your position,
+-- facing is re-applied right before the game reads it, and every Input remote call is logged
+-- so "why didn't it aim" always has an answer (Misc > Copy Debug Info).
 
-local VERSION = "1.3.0"
-local CFG_FILE = "vb_hub_cfg.json"
+local VERSION = "2.0.0"
+local CFG_FILE = "vb_hub_cfg_v2.json"
+local DUMP_FILE = "vb_hub_debug.txt"
 local LIB_CACHE = "vb_hub_ui_cache.lua"
 local LIB_URLS = {
 	"https://raw.githubusercontent.com/mechupacristopher-creator/lua/main/lib/eze_ui.lua",
 	"https://cdn.jsdelivr.net/gh/mechupacristopher-creator/lua@main/lib/eze_ui.lua", -- fallback mirror
 }
 
-local UPDATE_HZ = 20            -- background target refresh rate (a fresh target is also computed on every aimed shot)
-local GRID_STEP = 1.5           -- studs between candidate landing spots
-local LOOKAHEAD = 1 / 30        -- ball prediction step used by the serve timing logic
-local PEAK_DROP = 0.04          -- fallback: swing once closeness fell this far below its peak
-local SERVE_REACH_SCALE = 0.85  -- fraction of serve reach required before swinging
-local SERVE_HEIGHT_TOL = 1.1    -- allowed vertical error from the ideal serve contact height
-local POST_SWING_WINDOW = 0.25  -- seconds we keep sampling closeness after a swing (for the early/late readout)
-local MISS_RADIUS = 16          -- a landing counts as "our shot" only if it is within this many studs of the aim
-local WAIT_TIMEOUT = 20         -- seconds to wait for each game module/remote before giving up
+local UPDATE_HZ = 30          -- target refresh rate (computed outside the remote hook)
+local GRID_STEP = 1.5         -- studs between candidate landing spots
+local GAP_CAP = 22            -- clearance beyond this many studs from every defender counts as "fully open"
+local TARGET_MAX_AGE = 0.6    -- a target older than this is not used for a shot
+local LOOKAHEAD = 1 / 30      -- ball prediction step for the jump-serve reach check
+local PEAK_DROP = 0.04        -- fallback: swing once closeness fell this far below its peak
+local MAX_TRIES = 3           -- swing retries while the ideal window is still open
+local RETRY_AFTER = 0.35      -- seconds before a retry
+local MISS_RADIUS = 16        -- a landing counts as "our shot" only if within this many studs of the aim
+local WAIT_TIMEOUT = 20       -- seconds to wait for each game module/remote
+local LOG_MAX = 20            -- remote calls kept for the debug dump
 
 local G = getgenv()
 local TOKEN = {}
@@ -39,12 +49,19 @@ local S = {
 	cleanups = {},
 	aimed = 0,
 	autoSwings = 0,
+	tosses = 0,
+	seen = 0, -- Input remote calls the hook has seen
+	remoteLog = {},
 	lastSpot = "-",
 	lastLand = "-",
 	lastErr = "none",
-	boost = 0,       -- auto-learned extra landing margin (studs)
-	inStreak = 0,    -- consecutive in-court landings of our own shots
-	lastMiss = nil,  -- distance between aimed spot and actual landing (studs)
+	aimStatus = "no shot yet",
+	swingWhy = "-",
+	tossStatus = "idle",
+	sideSrc = "-",
+	boost = 0,
+	inStreak = 0,
+	lastMiss = nil,
 }
 G.EzeVB = S
 
@@ -90,30 +107,34 @@ local function main()
 	if not alive() then return end
 
 	-- -----------------------------------------------------------------------
-	-- Config (validated, clamped, debounced save)
+	-- Config. Only autoSpike is on the UI; the rest can be edited in the JSON file
+	-- (Unload first, edit, re-execute).
 	-- -----------------------------------------------------------------------
 	local DEFAULTS = {
-		silentAim = false,
-		aimServe = true,
-		lineInset = 0.3,
-		coverRadius = 7,
-		curve = true,
+		autoSpike = false,
+		autoToss = true,     -- auto-toss the serve ball
+		tossDelay = 2,       -- seconds in the serve position before the toss
+		tossHold = 1.2,      -- max seconds the toss input is held (toss-on-release / charge designs)
+		lineInset = 0.8,     -- base safety margin from the lines (studs)
+		autoInset = true,    -- learn extra margin from in/out results
+		coverRadius = 9,     -- a defender this close to a spot "covers" it (dives included)
+		leadTime = 0.5,      -- seconds of defender movement we predict ahead
+		minCloseness = 0.25, -- fallback swing floor when the game never flags "ideal"
+		anticipate = 0,      -- seconds to swing before the predicted closeness peak (0 = off)
+		curve = false,       -- curve shots into the target (needs the Curve trait)
 		curveWidth = 10,
 		curveBack = 12,
-		autoSpike = false,
-		minCloseness = 0.6,
-		autoInset = true,   -- learn the landing margin from in/out results
-		leadTime = 0.5,     -- seconds of defender movement we predict ahead
-		anticipate = 0,     -- seconds to swing before the predicted closeness peak (0 = off)
 	}
 	local LIMITS = {
+		tossDelay = { 0, 10 },
+		tossHold = { 0.1, 3 },
 		lineInset = { 0, 3 },
 		coverRadius = { 2, 15 },
+		leadTime = { 0, 1.5 },
+		minCloseness = { 0.1, 1 },
+		anticipate = { 0, 0.15 },
 		curveWidth = { 2, 20 },
 		curveBack = { 4, 30 },
-		minCloseness = { 0.2, 1 },
-		leadTime = { 0, 1.5 },
-		anticipate = { 0, 0.15 },
 	}
 
 	local function sanitize(key, v)
@@ -174,15 +195,32 @@ local function main()
 		return ch and ch:FindFirstChild("HumanoidRootPart")
 	end
 
-	local function geo()
+	-- Which half is the enemy's? Prefer YOUR actual position (reliable), fall back to myTeam.
+	local function enemySide(M, o, root)
+		local now = os.clock()
+		if root then
+			local dx = root.Position.X - o.X
+			if math.abs(dx) > 3 then
+				S.sideVal, S.sideAt, S.sideTeam = dx > 0 and -1 or 1, now, M.myTeam
+				S.sideSrc = "position"
+			end
+		end
+		if S.sideVal and S.sideTeam == M.myTeam and now - S.sideAt < 10 then return S.sideVal end
+		S.sideSrc = "team (fallback)"
+		return M.myTeam == 1 and 1 or -1
+	end
+
+	local function geo(root)
 		local M = IC.Match
 		if not M or not M.origin then return nil end
-		return M, M.origin, M.myTeam == 1 and 1 or -1, M.depth or 33.5, (M.width or 37.5) / 2
+		local o = M.origin
+		return M, o, enemySide(M, o, root), M.depth or 33.5, (M.width or 37.5) / 2
 	end
 
 	-- -----------------------------------------------------------------------
-	-- Target selection
-	-- Court coordinates: x = depth into the enemy half (0 at the origin), z = lateral offset.
+	-- Targeting. Court coordinates: x = depth into the enemy half (0 at the net), z = lateral.
+	-- Goal: the spot FARTHEST from every defender (now and where they are heading) that is also
+	-- hard to reach: deep and wide. Clearance dominates, depth and width break ties.
 	-- -----------------------------------------------------------------------
 	local function enemies(o, side, depth, hw)
 		local list = {}
@@ -196,11 +234,7 @@ local function main()
 					if d.X * side > -1 and math.abs(d.X) < depth + 12 and math.abs(d.Z) < hw + 12 and math.abs(d.Y) < 40 then
 						local v = r.AssemblyLinearVelocity
 						local x, z = d.X * side, d.Z
-						table.insert(list, {
-							x = x, z = z,
-							px = x + v.X * side * lead, -- where this defender will probably be
-							pz = z + v.Z * lead,
-						})
+						table.insert(list, { x = x, z = z, px = x + v.X * side * lead, pz = z + v.Z * lead })
 					end
 				end
 			end
@@ -211,22 +245,22 @@ local function main()
 		return list
 	end
 
-	-- Scans the whole enemy court. A spot is "safe" when no defender (now or predicted) is within
-	-- the cover radius. Safe spots are ranked by depth first (so: deepest reachable-by-nobody),
-	-- then by extra clearance, then by how wide it is. If nothing is safe, take the biggest gap.
 	local function pickSpot(foes, ex, sz, mySide)
 		local cover = cfg.coverRadius
 		local xMin = math.min(8, ex * 0.5)
+		local xSpan = math.max(ex - xMin, 1)
 		local nx = math.max(1, math.ceil((ex - xMin) / GRID_STEP))
 		local nz = math.max(1, math.ceil((2 * sz) / GRID_STEP))
 		local nf = #foes
-		local bestScore, bx, bz, bgap, bsafe = -math.huge, nil, nil, nil, nil
+		local cap2 = GAP_CAP * GAP_CAP
+		local bestScore, bx, bz, bgap = -math.huge, nil, nil, nil
 
 		for i = 0, nx do
 			local x = xMin + (ex - xMin) * i / nx
+			local depthFrac = (x - xMin) / xSpan
 			for j = 0, nz do
 				local z = -sz + 2 * sz * j / nz
-				local g2 = 3600 -- "no defender nearby" = 60 studs
+				local g2 = cap2
 				for k = 1, nf do
 					local f = foes[k]
 					local dx, dz = f.x - x, f.z - z
@@ -237,23 +271,16 @@ local function main()
 					if d2 < g2 then g2 = d2 end
 				end
 				local gap = math.sqrt(g2)
-				local safe = gap >= cover
-				local score
-				if safe then
-					score = 1000 + x * 3 + math.min(gap - cover, cover) * 1.5 + math.abs(z) * 0.4
-						+ (((z >= 0 and 1 or -1) == mySide) and 0.5 or 0)
-				else
-					score = gap * 10 + x * 0.1
-				end
-				if score > bestScore then
-					bestScore, bx, bz, bgap, bsafe = score, x, z, gap, safe
-				end
+				local score = gap + depthFrac * 6 + (math.abs(z) / sz) * 2.5
+				if gap < cover then score -= (cover - gap) * 4 end -- inside someone's reach: heavy penalty
+				if (z >= 0 and 1 or -1) == mySide then score += 0.3 end
+				if score > bestScore then bestScore, bx, bz, bgap = score, x, z, gap end
 			end
 		end
-		return bx, bz, bgap, bsafe
+		return bx, bz, bgap
 	end
 
-	local function describe(x, z, ex, sz, safe)
+	local function describe(x, z, ex, sz, gap)
 		local deep = x >= ex - 0.05
 		local wide = math.abs(z) >= sz - 0.05
 		local kind
@@ -261,7 +288,7 @@ local function main()
 		elseif deep then kind = "end line"
 		elseif wide then kind = "sideline"
 		else kind = "open court" end
-		if not safe then kind = kind .. " (all covered)" end
+		if gap < cfg.coverRadius then kind = kind .. " (best of covered)" end
 		return kind
 	end
 
@@ -270,8 +297,8 @@ local function main()
 	end
 
 	local function computeSpot()
-		local M, o, side, depth, hw = geo()
 		local root = getRoot()
+		local M, o, side, depth, hw = geo(root)
 		if not M or not root then clearSpot() return end
 
 		local inset = math.clamp(cfg.lineInset + (cfg.autoInset and S.boost or 0), 0, 4)
@@ -280,19 +307,20 @@ local function main()
 
 		local foes = enemies(o, side, depth, hw)
 		local mySide = root.Position.Z >= o.Z and 1 or -1
-		local bx, bz, gap, safe = pickSpot(foes, ex, sz, mySide)
+		local bx, bz, gap = pickSpot(foes, ex, sz, mySide)
 		if not bx then clearSpot() return end
 
 		local out = bz >= 0 and 1 or -1
 		S.spot = Vector3.new(o.X + bx * side, o.Y, o.Z + bz)
 		S.curveFrom = Vector3.new(o.X + (bx - cfg.curveBack) * side, o.Y, o.Z + bz + out * cfg.curveWidth)
-		S.lastSpot = string.format("%s (depth %.1f, side %.1f, gap %.1f)", describe(bx, bz, ex, sz, safe), bx, bz, gap)
+		S.spotAt = os.clock()
+		S.lastSpot = string.format("%s (depth %.1f, side %.1f, nearest defender %.1f)", describe(bx, bz, ex, sz, gap), bx, bz, gap)
 	end
 
 	local lastCompute = 0
-	local function refreshSpot(force)
+	local function refreshSpot()
 		local now = os.clock()
-		if not force and now - lastCompute < 1 / UPDATE_HZ then return end
+		if now - lastCompute < 1 / UPDATE_HZ then return end
 		lastCompute = now
 		local ok, err = pcall(computeSpot)
 		if not ok then
@@ -310,7 +338,8 @@ local function main()
 	end
 
 	-- -----------------------------------------------------------------------
-	-- Silent aim: facing (per frame)
+	-- Facing. Applied on Heartbeat AND at the very end of the render step, so our value is
+	-- the last one written before the game reads it when you click.
 	-- -----------------------------------------------------------------------
 	local facingWritten, facingPrev
 	local function releaseFacing()
@@ -321,41 +350,54 @@ local function main()
 	end
 	onUnload(releaseFacing)
 
-	safeConnect(RunService.Heartbeat, "aim", function()
-		if not cfg.silentAim then
-			if S.spot or facingWritten ~= nil then
-				clearSpot()
-				S.lastSpot = "-"
-				releaseFacing()
-			end
+	local function applyFacing()
+		if not cfg.autoSpike then
+			if facingWritten ~= nil then releaseFacing() end
 			return
 		end
-		refreshSpot(false)
 		local dir, root = faceDir()
 		S.dir = dir
-		if dir and IC.GetMode and IC.GetMode() ~= "ground" and not (IC.Serving and not IC.Tossed) then
+		if dir and root and IC.GetMode and IC.GetMode() ~= "ground" and not (IC.Serving and not IC.Tossed) then
 			if IC._airFacingXZ ~= facingWritten then facingPrev = IC._airFacingXZ end
 			IC._airFacingXZ = dir
 			facingWritten = dir
 			root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
 		end
+	end
+
+	safeConnect(RunService.Heartbeat, "aim", function()
+		if not cfg.autoSpike then
+			if S.spot then clearSpot() S.lastSpot = "-" end
+			applyFacing()
+			return
+		end
+		refreshSpot()
+		applyFacing()
 	end)
 
-	-- -----------------------------------------------------------------------
-	-- Auto spike / serve timing
-	-- -----------------------------------------------------------------------
-	local swung, peak = false, 0
-	local swingTime, swingAt, swingPre, swingPost = 0, nil, 0, 0
+	local RS_NAME = "EzeVBFace"
+	local okBind = pcall(function()
+		RunService:BindToRenderStep(RS_NAME, Enum.RenderPriority.Last.Value + 1, function()
+			if not alive() then return end
+			local ok, err = pcall(applyFacing)
+			if not ok then S.lastErr = "face: " .. tostring(err) end
+		end)
+	end)
+	if okBind then onUnload(function() pcall(function() RunService:UnbindFromRenderStep(RS_NAME) end) end) end
 
-	-- Last three closeness samples, used to estimate when the peak will happen.
+	-- -----------------------------------------------------------------------
+	-- Auto spike: swing the moment the game says the contact is ideal.
+	-- NEVER swings in the serve-toss state (that would be the underhand serve).
+	-- -----------------------------------------------------------------------
+	local swung, swingTime, tries, peak = false, 0, 0, 0
 	local samp = { n = 0, t = { 0, 0, 0 }, c = { 0, 0, 0 } }
+
 	local function pushSample(t, c)
 		local st, sc = samp.t, samp.c
 		st[1], st[2], st[3] = st[2], st[3], t
 		sc[1], sc[2], sc[3] = sc[2], sc[3], c
 		samp.n = math.min(samp.n + 1, 3)
 	end
-	-- Returns (seconds until peak, estimated peak value), or nil if the curve is not rising/decelerating.
 	local function timeToPeak()
 		if samp.n < 3 then return nil end
 		local t, c = samp.t, samp.c
@@ -370,15 +412,16 @@ local function main()
 	end
 
 	local function resetSwing()
-		swung, peak = false, 0
+		swung, tries, peak = false, 0, 0
 		samp.n = 0
 	end
 
-	local function swing(closeNow)
+	local function swing(why)
 		swung = true
 		swingTime = os.clock()
-		swingAt, swingPre, swingPost = closeNow, peak, closeNow or 0
+		tries += 1
 		S.autoSwings += 1
+		S.swingWhy = why .. (tries > 1 and (" (retry " .. (tries - 1) .. ")") or "")
 		task.spawn(function()
 			pcall(IC.PrimaryDown)
 			task.wait()
@@ -386,68 +429,36 @@ local function main()
 		end)
 	end
 
-	local function swingReport()
-		if not swingAt then return "Last swing: -" end
-		local verdict = "on peak"
-		if swingPost > swingAt + 0.02 then
-			verdict = "EARLY"
-		elseif swingPre > swingAt + 0.02 then
-			verdict = "LATE"
-		end
-		return string.format("Last swing: %.2f (peak before %.2f, after %.2f) -> %s", swingAt, swingPre, swingPost, verdict)
-	end
-
-	safeConnect(RunService.Heartbeat, "auto", function()
+	safeConnect(RunService.Heartbeat, "swing", function()
 		if not cfg.autoSpike or not IC.Enabled then resetSwing() return end
 		local mode = IC.GetMode and IC.GetMode()
-		if mode ~= "air" and mode ~= "serveAir" and mode ~= "serveToss" then resetSwing() return end
-
-		if swung then
-			-- keep watching closeness briefly so the readout can say early / late / on peak
-			if swingAt and os.clock() - swingTime < POST_SWING_WINDOW then
-				local okp, bip = pcall(IC.BallInfo)
-				if okp and type(bip) == "table" then
-					local cp = tonumber(bip.reticleCloseness)
-					if cp and cp > swingPost then swingPost = cp end
-				end
-			end
-			return
-		end
+		if mode == "serveToss" then return end -- never the underhand serve
+		if mode ~= "air" and mode ~= "serveAir" then resetSwing() return end
 
 		local ok, bi = pcall(IC.BallInfo)
 		if not ok or type(bi) ~= "table" then return end
-		local root = getRoot()
+		local ideal = bi.reticleIdeal == true
+		local close = tonumber(bi.reticleCloseness) or 0
 
-		if mode == "serveToss" then
-			local char = LP.Character
-			local traj = bi.traj or IC._lastTossTraj
-			if not root or not traj or not IC.Tossed then return end
-			local mods = Config.ComputeTraitModifiers(char) or {}
-			local reach, _b1, _b2, ideal = Config.GetServeReachBounds(
-				mods, IC.Match and IC.Match.mode, IC.DeviceMode == "touch", IC.DeviceMode == "gamepad")
-			if not reach or not ideal then return end
-			local now = workspace:GetServerTimeNow()
-			local rel = BallMath.PosAt(traj, now) - root.Position
-			local nxt = BallMath.PosAt(traj, now + LOOKAHEAD) - root.Position
-			local flat = Vector3.new(rel.X, 0, rel.Z).Magnitude
-			local off, nextOff = math.abs(rel.Y - ideal), math.abs(nxt.Y - ideal)
-			if flat <= reach * SERVE_REACH_SCALE and off <= SERVE_HEIGHT_TOL
-				and (nextOff >= off or nextOff > SERVE_HEIGHT_TOL) then
-				swing(nil)
-			end
+		if swung then
+			-- the window is still open and nothing happened: swing again
+			if ideal and tries < MAX_TRIES and os.clock() - swingTime > RETRY_AFTER then swing("ideal") end
 			return
 		end
-
-		local close = tonumber(bi.reticleCloseness) or 0
 		pushSample(os.clock(), close)
 
-		local ready = bi.reticleIdeal == true or (peak >= cfg.minCloseness and close < peak - PEAK_DROP)
+		if ideal then swing("ideal") return end
+
+		-- Fallbacks, only when the game does not flag "ideal": peak passed, or about to peak.
+		local ready = peak >= cfg.minCloseness and close < peak - PEAK_DROP
+		local why = "peak passed"
 		if not ready and cfg.anticipate > 0 then
 			local tp, est = timeToPeak()
-			if tp and tp <= cfg.anticipate and est >= cfg.minCloseness then ready = true end
+			if tp and tp <= cfg.anticipate and est >= cfg.minCloseness then ready, why = true, "peak anticipated" end
 		end
 
 		if mode == "serveAir" then
+			local root = getRoot()
 			local traj = bi.traj or IC._lastTossTraj
 			local H = Config.Hit
 			if not root or not traj or not H then return end
@@ -458,16 +469,64 @@ local function main()
 					and r.Y >= H.JumpServeLow and r.Y <= H.JumpServeHigh
 			end
 			if not inReach(now) then return end
-			ready = ready or not inReach(now + LOOKAHEAD)
+			if not ready and not inReach(now + LOOKAHEAD) then ready, why = true, "leaving reach" end
 		end
 
-		if ready then swing(close) end
+		if ready then swing(why) end
 		if close > peak then peak = close end
 	end)
 
 	-- -----------------------------------------------------------------------
+	-- Auto toss: in the serve position, after tossDelay seconds, toss the ball so you only jump.
+	-- Uses the same primary-input path the old auto-swing used (IC.PrimaryDown / PrimaryUp).
+	-- Holds the input until the game reports Tossed (or tossHold elapses), then releases.
+	-- -----------------------------------------------------------------------
+	local serveSince, tossTries, tossing = nil, 0, false
+	safeConnect(RunService.Heartbeat, "toss", function()
+		local ready = cfg.autoSpike and cfg.autoToss and IC.Enabled and IC.Serving and not IC.Tossed
+		if not ready then
+			serveSince, tossTries = nil, 0
+			if not tossing and not IC.Serving then S.tossStatus = "idle" end
+			return
+		end
+		if tossing then return end
+		local now = os.clock()
+		serveSince = serveSince or now
+		local elapsed = now - serveSince
+		if elapsed < cfg.tossDelay then
+			S.tossStatus = string.format("tossing in %.1fs", cfg.tossDelay - elapsed)
+			return
+		end
+		if tossTries >= 3 then
+			S.tossStatus = "toss not confirmed after 3 tries - Misc > Copy Debug Info"
+			return
+		end
+		tossTries += 1
+		tossing = true
+		task.spawn(function()
+			S.tossStatus = "tossing..."
+			pcall(IC.PrimaryDown)
+			local t0 = os.clock()
+			while alive() and not IC.Tossed and os.clock() - t0 < cfg.tossHold do task.wait() end
+			pcall(IC.PrimaryUp)
+			local t1 = os.clock()
+			while alive() and not IC.Tossed and os.clock() - t1 < 0.6 do task.wait() end
+			tossing = false
+			if IC.Tossed then
+				S.tosses += 1
+				S.tossStatus = "tossed - jump now"
+			else
+				S.tossStatus = "toss not registered (try " .. tossTries .. ")"
+				serveSince = os.clock() - cfg.tossDelay + 1 -- next try in 1s
+			end
+		end)
+	end)
+	onUnload(function() tossing = false end)
+
+	-- -----------------------------------------------------------------------
 	-- Remote hook: rewrites the aim target of outgoing hit remotes.
-	-- Any internal failure falls through to the untouched original call.
+	-- IMPORTANT: nothing in here may call an Instance method (that would clobber the namecall
+	-- method). It only reads state that Heartbeat already computed.
 	-- -----------------------------------------------------------------------
 	local HAS_HOOK = type(hookmetamethod) == "function" and type(newcclosure) == "function"
 		and type(checkcaller) == "function" and type(getnamecallmethod) == "function"
@@ -475,51 +534,91 @@ local function main()
 
 	local AIM_VERBS = { spike = true, spikeAim = true, spikeStart = true, curveAim = true }
 
-	local function rewrite(verb, vec, opts)
-		if not cfg.silentAim or typeof(vec) ~= "Vector3" then return nil end
-		if not (AIM_VERBS[verb] or (cfg.aimServe and verb == "bump" and IC.Serving and IC.Tossed)) then return nil end
+	local function descArg(a)
+		local t = typeof(a)
+		if t == "Vector3" then return string.format("V3(%.1f,%.1f,%.1f)", a.X, a.Y, a.Z) end
+		if t == "table" then
+			local ks, n = {}, 0
+			for k, v in pairs(a) do
+				n += 1
+				ks[n] = tostring(k) .. "=" .. typeof(v)
+				if n >= 8 then break end
+			end
+			return "{" .. table.concat(ks, ",") .. "}"
+		end
+		if t == "string" or t == "number" or t == "boolean" then return tostring(a) end
+		return t
+	end
 
-		refreshSpot(true) -- fresh target at the moment of the shot
+	local function logCall(args, result)
+		local parts = {}
+		for i = 1, math.min(args.n, 5) do parts[i] = descArg(args[i]) end
+		local log = S.remoteLog
+		log[#log + 1] = string.format("%.1f  %s  ->  %s", os.clock() % 1000, table.concat(parts, " | "), result)
+		if #log > LOG_MAX then table.remove(log, 1) end
+	end
+
+	-- Returns true when args were modified in place.
+	local function processFire(args)
+		local verb = args[1]
+		if type(verb) ~= "string" then return false end
+		S.seen += 1
+		local vec, opts = args[2], args[3]
+		local vl = string.lower(verb)
+		local isAim = AIM_VERBS[verb] or string.find(vl, "spike", 1, true) or string.find(vl, "curve", 1, true)
+		local isServeHit = cfg.autoSpike and verb == "bump" and IC.Serving and IC.Tossed
+
+		local why
+		if not cfg.autoSpike then why = "off"
+		elseif not (isAim or isServeHit) then why = "not an aimed verb"
+		elseif typeof(vec) ~= "Vector3" then why = "arg2 is " .. typeof(vec)
+		elseif not S.spot or not S.spotAt or os.clock() - S.spotAt > TARGET_MAX_AGE then why = "NO TARGET (stale or none)"
+		elseif math.abs(vec.Magnitude - 1) < 0.03 then why = "arg2 looks like a direction, not a position"
+		end
+		if why then
+			S.aimStatus = "last " .. verb .. ": not aimed - " .. why
+			logCall(args, "not aimed: " .. why)
+			return false
+		end
+
 		local spot = S.spot
-		if not spot then return nil end
-		local dir = faceDir()
-
-		if type(opts) == "table" and dir and verb ~= "bump" then opts.airFaceXZ = dir end
+		args[2] = spot
+		if type(opts) == "table" and S.dir and verb ~= "bump" then opts.airFaceXZ = S.dir end
 		if verb == "spike" or verb == "bump" then
-			S.aimed += 1
-			S.lastShot = { spot = spot, t = os.clock() }
+			local t = os.clock()
+			if not S.lastAimT or t - S.lastAimT > 0.02 then S.aimed += 1 end
+			S.lastAimT = t
+			S.lastShot = { spot = spot, t = t }
 			if cfg.curve and type(opts) == "table" and not opts.dumpSpike and S.curveFrom then
 				opts.curveFrom = S.curveFrom
 			end
 		end
-		return spot, opts
-	end
-
-	local function safeRewrite(...)
-		local ok, a, b = pcall(rewrite, ...)
-		if ok then return a, b end
-		S.lastErr = "hook: " .. tostring(a)
-		return nil
+		S.aimStatus = "last " .. verb .. ": AIMED"
+		logCall(args, string.format("AIMED (was %s)", descArg(vec)))
+		return true
 	end
 
 	if HAS_HOOK then
 		local oldNC
 		oldNC = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-			if self == InputR and alive() and not checkcaller() and getnamecallmethod() == "FireServer" then
-				local verb = ...
-				local newVec, newOpts = safeRewrite(...)
-				if newVec then
-					return oldNC(self, verb, newVec, newOpts, select(4, ...))
+			local method = getnamecallmethod() -- read FIRST
+			if self == InputR and method == "FireServer" and alive() and not checkcaller() then
+				local args = table.pack(...)
+				local ok, changed = pcall(processFire, args)
+				if setnamecallmethod then setnamecallmethod(method) end
+				if ok and changed then
+					return oldNC(self, table.unpack(args, 1, args.n))
 				end
+				if not ok then S.lastErr = "hook: " .. tostring(changed) end
 			end
 			return oldNC(self, ...)
 		end))
 	end
 
-	-- Landing results: update the readout and auto-tune the landing margin.
+	-- Landing results: readout + landing-margin auto-tune.
 	safeConnect(EventR.OnClientEvent, "event", function(kind, data)
 		if kind ~= "point" or type(data) ~= "table" or typeof(data.at) ~= "Vector3" then return end
-		local M, o, side = geo()
+		local M, o, side = geo(getRoot())
 		if not M then return end
 		S.lastLand = string.format("depth %.1f, side %.1f (%s)",
 			(data.at.X - o.X) * side, data.at.Z - o.Z, data.inCourt and "in" or "out")
@@ -527,7 +626,7 @@ local function main()
 		local shot = S.lastShot
 		if not shot or os.clock() - shot.t > 6 then return end
 		local miss = Vector3.new(data.at.X - shot.spot.X, 0, data.at.Z - shot.spot.Z).Magnitude
-		if miss > MISS_RADIUS then return end -- probably not our ball
+		if miss > MISS_RADIUS then return end
 		S.lastShot = nil
 		S.lastMiss = miss
 		if not cfg.autoInset then return end
@@ -542,6 +641,89 @@ local function main()
 			end
 		end
 	end)
+
+	-- -----------------------------------------------------------------------
+	-- Debug dump (file + clipboard): everything needed to wire the parts that depend on the game
+	-- -----------------------------------------------------------------------
+	local PATTERNS = { "thunder", "charge", "energ", "gauge", "nishikawa", "toss", "serve", "trait", "jump", "hit" }
+	local function matches(name)
+		local l = string.lower(tostring(name))
+		for _, p in ipairs(PATTERNS) do
+			if string.find(l, p, 1, true) then return true end
+		end
+		return false
+	end
+	local function primitive(v)
+		local t = type(v)
+		if t == "number" or t == "boolean" or t == "string" then return tostring(v) end
+		return t
+	end
+
+	local function buildDump()
+		local out = {}
+		local function add(s) out[#out + 1] = s end
+		add("Eze Hub VB v" .. VERSION .. " debug dump")
+		add(string.format("autoSpike=%s hook=%s hookCallsSeen=%d aimed=%d swings=%d tosses=%d",
+			tostring(cfg.autoSpike), tostring(HAS_HOOK), S.seen, S.aimed, S.autoSwings, S.tosses))
+		add(string.format("mode=%s Enabled=%s Serving=%s Tossed=%s", tostring(IC.GetMode and IC.GetMode()),
+			tostring(IC.Enabled), tostring(IC.Serving), tostring(IC.Tossed)))
+		add("side source: " .. S.sideSrc .. " | target: " .. S.lastSpot)
+		add("last error: " .. S.lastErr)
+		add("toss: " .. S.tossStatus .. " | swing: " .. S.swingWhy .. " | aim: " .. S.aimStatus)
+		add("")
+		add("== IC.Match ==")
+		local M = IC.Match
+		if type(M) == "table" then
+			for k, v in pairs(M) do add("  " .. tostring(k) .. " = " .. (typeof(v) == "Vector3" and tostring(v) or primitive(v))) end
+		else
+			add("  (nil)")
+		end
+		add("")
+		add("== IC members ==")
+		local names = {}
+		for k, v in pairs(IC) do names[#names + 1] = tostring(k) .. ":" .. type(v) .. (type(v) ~= "function" and type(v) ~= "table" and ("=" .. primitive(v)) or "") end
+		table.sort(names)
+		for _, n in ipairs(names) do add("  " .. n) end
+		add("")
+		add("== Config members matching " .. table.concat(PATTERNS, "/") .. " ==")
+		for k, v in pairs(Config) do
+			if matches(k) then
+				add("  " .. tostring(k) .. ":" .. type(v) .. (type(v) ~= "function" and type(v) ~= "table" and ("=" .. primitive(v)) or ""))
+				if type(v) == "table" then
+					local n = 0
+					for k2, v2 in pairs(v) do
+						n += 1
+						if n > 25 then add("    ...") break end
+						add("    " .. tostring(k2) .. " = " .. primitive(v2))
+					end
+				end
+			end
+		end
+		add("")
+		add("== ReplicatedStorage.VB / VBClient children ==")
+		for _, folder in ipairs({ VBShared, VBClient }) do
+			local names2 = {}
+			for _, c in ipairs(folder:GetChildren()) do names2[#names2 + 1] = c.Name .. " (" .. c.ClassName .. ")" end
+			table.sort(names2)
+			add("  " .. folder.Name .. ": " .. table.concat(names2, ", "))
+		end
+		add("")
+		add("== last Input remote calls (newest last) ==")
+		for _, l in ipairs(S.remoteLog) do add("  " .. l) end
+		return table.concat(out, "\n")
+	end
+
+	local function saveDump(notify)
+		local ok, text = pcall(buildDump)
+		if not ok then
+			S.lastErr = "dump: " .. tostring(text)
+			return
+		end
+		pcall(writefile, DUMP_FILE, text)
+		local copied = false
+		if type(setclipboard) == "function" then copied = pcall(setclipboard, text) end
+		return copied
+	end
 
 	-- -----------------------------------------------------------------------
 	-- UI library (primary URL, mirror, then last good cached copy)
@@ -577,21 +759,6 @@ local function main()
 	if not alive() then pcall(function() Library:Unload() end) return end
 	S.lib = Library
 
-	local function setCfg(key)
-		return function(v)
-			if type(v) ~= type(cfg[key]) then return end
-			v = sanitize(key, v)
-			if cfg[key] ~= v then
-				cfg[key] = v
-				saveCfg()
-			end
-		end
-	end
-	local function toggle(sec, name, key)
-		return sec:Toggle({ name = name, default = cfg[key], Callback = setCfg(key) })
-	end
-
-	-- One updater loop for every live label; only touches the UI when the text changed.
 	local live = {}
 	local function liveLabel(sec, getText)
 		local l = sec:Label({ name = getText() })
@@ -612,53 +779,63 @@ local function main()
 
 	local win = Library:window({ name = "Eze Hub" })
 
-	local atk = win:Tab({ name = "Attack", icon = "lucide:crosshair" })
-	local sa = atk:Section({ name = "Silent Aim", side = "left" })
-	toggle(sa, "Silent Aim", "silentAim")
-	toggle(sa, "Aim Serves Too", "aimServe")
-	sa:Label({ name = "Scans the whole enemy court and hits the deepest spot no defender can reach: deep corner first, then end line, sideline, open court. If every spot is covered it takes the biggest gap." })
-	sa:Slider({ name = "Defender Reach (studs)", min = 2, max = 15, default = cfg.coverRadius, decimals = 1, Callback = setCfg("coverRadius") })
-	sa:Slider({ name = "Defender Prediction (s)", min = 0, max = 1.5, default = cfg.leadTime, decimals = 2, Callback = setCfg("leadTime") })
-	sa:Label({ name = "Reach = how far a defender can get to the ball (dives included). Raise it if people still dig your hits. Prediction = how far ahead we project defender movement." })
-	sa:Slider({ name = "Line Inset", min = 0, max = 3, default = cfg.lineInset, decimals = 1, Callback = setCfg("lineInset") })
-	toggle(sa, "Auto-Tune Landing Margin", "autoInset")
-	sa:Label({ name = "Line Inset is your base safety margin from the lines. Auto-tune adds more margin after balls land out and trims it again after 5 in a row." })
-	toggle(sa, "Curve Into Corners", "curve")
-	sa:Slider({ name = "Curve Width", min = 2, max = 20, default = cfg.curveWidth, decimals = 1, Callback = setCfg("curveWidth") })
-	sa:Slider({ name = "Curve Back Distance", min = 4, max = 30, default = cfg.curveBack, decimals = 1, Callback = setCfg("curveBack") })
-	sa:Label({ name = "Bends the ball out around the antenna and back into the target. Needs the Curve trait equipped." })
+	local tab = win:Tab({ name = "Auto Spike", icon = "lucide:crosshair" })
+	local main_ = tab:Section({ name = "Auto Spike", side = "left" })
+	main_:Toggle({
+		name = "Auto Spike",
+		default = cfg.autoSpike,
+		Callback = function(v)
+			if type(v) == "boolean" and cfg.autoSpike ~= v then
+				cfg.autoSpike = v
+				saveCfg()
+			end
+		end,
+	})
+	main_:Label({ name = "ON = everything: swings the moment the game shows the green cross, never underhand serves, auto-tosses the serve after 2s (you just jump), and aims at the spot farthest from the defenders and hardest to reach." })
 
-	local st = atk:Section({ name = "Status", side = "right" })
-	toggle(st, "Auto Spike Timing", "autoSpike")
-	st:Label({ name = "Jump as usual. The hub swings at the best contact point for spikes and serves. For serves, just toss." })
-	st:Slider({ name = "Min Contact Quality", min = 0.2, max = 1, default = cfg.minCloseness, decimals = 2, Callback = setCfg("minCloseness") })
-	st:Slider({ name = "Peak Anticipation (s)", min = 0, max = 0.15, default = cfg.anticipate, decimals = 2, Callback = setCfg("anticipate") })
-	st:Label({ name = "0 = swing just after the peak. Raise it (try 0.03 to 0.06) to swing slightly before the peak and cancel input delay. The Last swing readout says EARLY or LATE so you can tune it." })
+	local st = tab:Section({ name = "Status", side = "right" })
 	liveLabel(st, function() return "Target: " .. S.lastSpot end)
+	liveLabel(st, function() return "Aim: " .. S.aimStatus end)
+	liveLabel(st, function() return "Swing: " .. S.swingWhy end)
+	liveLabel(st, function() return "Serve toss: " .. S.tossStatus end)
 	liveLabel(st, function() return "Last ball landed: " .. S.lastLand end)
 	liveLabel(st, function()
-		local b = cfg.autoInset and S.boost or 0
-		local miss = S.lastMiss and string.format("%.1f studs", S.lastMiss) or "-"
-		return string.format("Margin: %.1f + %.1f auto  |  last aim error: %s", cfg.lineInset, b, miss)
+		return string.format("Aimed hits: %d  |  Swings: %d  |  Tosses: %d", S.aimed, S.autoSwings, S.tosses)
 	end)
-	liveLabel(st, swingReport)
-	liveLabel(st, function() return "Aimed hits: " .. S.aimed .. "  |  Auto swings: " .. S.autoSwings end)
 
 	local miscTab = win:Tab({ name = "Misc", icon = "lucide:info" })
 	local actions = miscTab:Section({ name = "Script", side = "left" })
 	actions:Label({ name = "v" .. VERSION .. " - RightControl toggles the UI" })
+	actions:Button({
+		name = "Copy Debug Info",
+		Callback = function()
+			local copied = saveDump()
+			Library:create_notification({
+				name = copied and "Debug info copied to clipboard (and saved to " .. DUMP_FILE .. ")" or "Debug info saved to " .. DUMP_FILE,
+				duration = 4,
+			})
+		end,
+	})
 	actions:Button({ name = "Unload Script", Callback = function() S.Unload() end })
 
 	local diag = miscTab:Section({ name = "Diagnostics", side = "right" })
 	liveLabel(diag, function()
 		local mode = IC.GetMode and IC.GetMode() or "?"
-		return "State: " .. tostring(mode) .. "  |  Hook: " .. (HAS_HOOK and "ready" or "UNAVAILABLE")
+		return string.format("State: %s  |  Hook: %s  |  Input calls seen: %d", tostring(mode), HAS_HOOK and "ready" or "UNAVAILABLE", S.seen)
+	end)
+	liveLabel(diag, function() return "Enemy side from: " .. S.sideSrc end)
+	liveLabel(diag, function()
+		local b = cfg.autoInset and S.boost or 0
+		local miss = S.lastMiss and string.format("%.1f studs", S.lastMiss) or "-"
+		return string.format("Margin: %.1f + %.1f auto  |  last aim error: %s", cfg.lineInset, b, miss)
 	end)
 	liveLabel(diag, function() return "Last error: " .. string.sub(S.lastErr, 1, 140) end)
 
 	local msg = "Eze Hub loaded - RightControl to toggle"
-	if not HAS_HOOK then msg = "Eze Hub loaded, but your executor lacks hook support: Silent Aim is disabled" end
+	if not HAS_HOOK then msg = "Eze Hub loaded, but your executor lacks hook support: aiming is disabled" end
 	Library:create_notification({ name = msg, duration = 4 })
+
+	task.delay(3, function() if alive() then saveDump() end end)
 end
 
 local ok, err = pcall(main)
