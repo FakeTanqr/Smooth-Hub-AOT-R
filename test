@@ -3451,7 +3451,7 @@ do
         local label=row:Right():Label({Text="Off"})
         task.spawn(function()
             while Alive() do
-                pcall(function() label.Text=tostring(Farm.InputStatus or "Starting").."\n"..SH.SlashSaveStatus.."\nNape guard: "..tostring(Farm.NapeGuard or "starts with the farm") end)
+                pcall(function() label.Text=tostring(Farm.InputStatus or "Starting").."\n"..SH.SlashSaveStatus.."\nNape guard: "..tostring(Farm.NapeGuard or "starts with the farm").."\nHover: "..tostring(Farm.HoverInfo or "-") end)
                 task.wait(.5)
             end
         end)
@@ -3773,7 +3773,9 @@ do
     end
     -- one gate for movement / noclip / safe farm while the center worker is farming
     local function FarmActive()
-        if not (Cfg.AutoFarm or Cfg.AutoFarmThunder) or not Farm.CanUseHere() then return false end
+        -- Auto Clear Wave switches Auto Farm [Blades]/[TS] off, so it has to count as "farming" here too,
+        -- otherwise wave mode never hovers or noclips
+        if not (Cfg.AutoFarm or Cfg.AutoFarmThunder or (Cfg.AutoClearWave and SH.PlayOn())) or not Farm.CanUseHere() then return false end
         if Farm.Refilling or Farm.FailSafeActive or Farm.LootBusy or Farm.NpcBusy or SH.QuestHold then return false end
         if Farm.PauseUntil and Farm.PauseUntil > os.clock() then return false end
         return true
@@ -4255,6 +4257,7 @@ do
         params.FilterDescendantsInstances = ignore
         local hit = workspace:Raycast(Vector3.new(cx, 3000, cz), Vector3.new(0, -6000, 0), params)
         local groundY = hit and hit.Position.Y or 0
+        MapCenter.n = #xs
         return Vector3.new(cx, groundY, cz)
     end
     local function TitanCentroid()
@@ -4283,6 +4286,7 @@ do
                 MapCenter.busy = false
             end)
         end
+        Farm.MapCenterSrc = MapCenter.pos and ("map parts: " .. tostring(MapCenter.n or "?")) or "titans centroid"
         return MapCenter.pos or TitanCentroid()
     end
     -- Hover height is measured from where the titans really stand (median root height), not from whatever roof the
@@ -4312,20 +4316,41 @@ do
         end
         return hoverCache.y or fallback
     end
+    -- Ground height straight below a point (ignores your character and the titans). Cached for 1s.
+    local groundCache = { at = 0, y = nil }
+    function Farm.GroundBelow(pos)
+        local now = os.clock()
+        if now - groundCache.at > 1 then
+            groundCache.at = now
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            local ignore = {}
+            if LocalPlayer.Character then ignore[#ignore + 1] = LocalPlayer.Character end
+            local titans = workspace:FindFirstChild("Titans")
+            if titans then ignore[#ignore + 1] = titans end
+            params.FilterDescendantsInstances = ignore
+            local hit = workspace:Raycast(pos, Vector3.new(0, -4000, 0), params)
+            groundCache.y = hit and hit.Position.Y or nil
+        end
+        return groundCache.y
+    end
     Farm.MoveStatus = "Idle"
+    local HV = { last = nil, lastAt = 0, snaps = 0, snapMax = 0 }   -- hover measurement: did the game move you away from where we put you?
     local lastChar, readyAt = nil, 0
     task.spawn(function()
         while Alive() do
             local dt = RunService.Heartbeat:Wait()
             local okMove, errMove = pcall(function()
             local root, char = MyRoot()
+            if not root or not FarmActive() then HV.last = nil end
             if char ~= lastChar then
                 lastChar = char
+                HV.snaps, HV.snapMax = 0, 0
                 Farm.CharSpawnAt = os.clock()
                 readyAt = os.clock() + (Cfg.StartDelay or 0)
             end
             if not FarmActive() then
-                Farm.MoveStatus = (Cfg.AutoFarm or Cfg.AutoFarmThunder) and "Paused" or "Idle"
+                Farm.MoveStatus = (Cfg.AutoFarm or Cfg.AutoFarmThunder or (Cfg.AutoClearWave and SH.PlayOn())) and "Paused" or "Idle"
             elseif not root then
                 Farm.MoveStatus = "Waiting for character"
             elseif os.clock() < readyAt then
@@ -4335,14 +4360,33 @@ do
                 pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
             else
                 local center = Farm.MapCenter()
-                if not center then
-                    Farm.MoveStatus = "Finding map center"
+                local gx, gz, gy, label
+                if center then
+                    gx, gz, label = center.X, center.Z, "map center"
+                    gy = Farm.HoverGroundY(center.Y)
+                else
+                    -- map centre not known yet (map parts not streamed in, no titans yet): rise straight up from here
+                    -- instead of standing still, and keep looking for the centre
+                    gx, gz, label = root.Position.X, root.Position.Z, "spot (map center not found yet)"
+                    gy = Farm.HoverGroundY(nil) or Farm.GroundBelow(root.Position)
+                end
+                if not gy then
+                    Farm.MoveStatus = "Finding ground"
                     pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
                 else
-                    local goal = Vector3.new(center.X, Farm.HoverGroundY(center.Y), center.Z) + Vector3.new(0, math.max(Cfg.FlyHeight or 150, 0), 0)
+                    local goal = Vector3.new(gx, gy, gz) + Vector3.new(0, math.max(Cfg.FlyHeight or 150, 0), 0)
                     local pos = root.Position
                     local diff = goal - pos
                     local dist = diff.Magnitude
+                    if HV.last and os.clock() - HV.lastAt < 0.5 then
+                        local off = (pos - HV.last).Magnitude
+                        if off > 4 then HV.snaps = HV.snaps + 1; HV.snapMax = math.max(HV.snapMax, off) end
+                    end
+                    if dist > 80 and os.clock() - (Farm.HoverStreamAt or 0) > 2 then
+                        -- far leg: ask the engine to stream the area around the hover point (StreamingEnabled maps)
+                        Farm.HoverStreamAt = os.clock()
+                        task.spawn(pcall, function() LocalPlayer:RequestStreamAroundAsync(goal, 0.5) end)
+                    end
                     local step = math.min((Cfg.FlySpeed or 600) * dt, dist)
                     local nextPos = (dist < 0.5 or dist <= step) and goal or (pos + diff.Unit * step)
                     -- the CFrame is written every frame, also while holding, so gravity can't pull you off the hover point
@@ -4351,11 +4395,18 @@ do
                         root.AssemblyLinearVelocity = Vector3.zero
                         root.AssemblyAngularVelocity = Vector3.zero
                     end)
-                    Farm.MoveStatus = (dist <= ARRIVE_DIST) and "Holding map center" or ("Flying to map center (" .. math.floor(dist) .. ")")
+                    HV.last, HV.lastAt = nextPos, os.clock()
+                    Farm.HoverInfo = ("goal %d,%d,%d | %d studs to go | center from %s | pushed away %d times (max %d studs)"):format(
+                        math.floor(goal.X), math.floor(goal.Y), math.floor(goal.Z), math.floor(dist), tostring(Farm.MapCenterSrc or "-"), HV.snaps, math.floor(HV.snapMax))
+                    Farm.MoveStatus = (dist <= ARRIVE_DIST) and ("Holding " .. label) or ("Flying to " .. label .. " (" .. math.floor(dist) .. ")")
                 end
             end
             end)
             if not okMove then Farm.MoveStatus = "Hover error: " .. tostring(errMove); warn(Farm.MoveStatus) end
+            do -- last-action breadcrumb: only when the hover state really changes (digits ignored)
+                local shown = (tostring(Farm.MoveStatus):gsub("%d+", "#"))
+                if shown ~= Farm.MoveCrumb then Farm.MoveCrumb = shown; SH.Crumb("hover: " .. tostring(Farm.MoveStatus)) end
+            end
         end
     end)
     end
@@ -4816,7 +4867,7 @@ do
                                     local m1 = Farm.ClickM1 and Farm.ClickM1()
                                     Slash(list)
                                     Farm.ClearWaveStatus = ("Clearing: hitting %d titan(s) (%d alive)%s"):format(#list, alive,
-                                        m1 and " | M1" or (" | M1 off: " .. tostring(Farm.M1 and Farm.M1.status or "n/a")))
+                                        (m1 and " | M1" or (" | M1 off: " .. tostring(Farm.M1 and Farm.M1.status or "n/a"))) .. " | " .. tostring(Farm.MoveStatus))
                                 end
                             else
                                 lastN = 0
@@ -4840,7 +4891,9 @@ do
             if ncStepped then ncStepped:Disconnect() end
             return
         end
-        if not FarmActive() then return end   -- farming always runs noclipped, whatever the saved NoClip switch says
+        -- noclip is on for every farm mode AND for every trip the hub makes (refill, crate, NPC visits), whatever the saved NoClip switch says
+        if not (Farm.CanUseHere() and (Cfg.AutoFarm or Cfg.AutoFarmThunder or (Cfg.AutoClearWave and SH.PlayOn())
+            or Farm.Refilling or Farm.LootBusy or Farm.NpcBusy)) then return end
         local _, char = MyRoot()
         if not char then return end
         if char ~= ncChar then
@@ -5259,11 +5312,33 @@ do
         end
         return nil,nil
     end
-    -- Remote refill has a reach limit enforced by the server. Its size is NOT known here, so it is measured at runtime:
-    -- stand off the station at each distance below (farthest first), fire the refill, and keep the farthest one that
-    -- really refilled in Farm.RefillReach. The ladder is a search grid, not a claim about the game's rule.
-    local REFILL_LADDER = { 140, 110, 85, 65, 48, 34, 22, 12, 5 }
-    Farm.RefillReach = nil
+    -- Remote refill: ONE trip, ONE fire. No distance search.
+    -- Stand-off = 75% of the refill prompt's own MaxActivationDistance, read from the game at run time: that is how far
+    -- the game itself lets you trigger a refill (the real "press R" one), so it is the farthest point the game already
+    -- accepts, minus a margin. UNVERIFIED assumption: the server's check is at least as wide as the prompt's.
+    -- If a trip is not confirmed, only the NEXT trip stands closer (x0.6, never below 4 studs); one trip never fires twice.
+    -- The stand point is on the straight line from the station towards where you were, so it is as high up as the reach
+    -- allows, and you don't move at all if you are already inside it.
+    Farm.RefillStand = nil
+    function Farm.RefillAnchor(station, stationPos)
+        local function WorldPos(par)
+            if not par then return nil end
+            if par:IsA("BasePart") then return par.Position end
+            if par:IsA("Attachment") then return par.WorldPosition end
+            return nil
+        end
+        local prompt = station:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if not prompt and station.Parent then
+            local p = station.Parent:FindFirstChildWhichIsA("ProximityPrompt", true)
+            local pp = p and WorldPos(p.Parent)
+            if pp and (pp - stationPos).Magnitude <= 25 then prompt = p end   -- only a prompt that really belongs to this station
+        end
+        if not prompt then return stationPos, nil end
+        local at = WorldPos(prompt.Parent) or stationPos
+        local reach = tonumber(prompt.MaxActivationDistance)
+        if reach and (reach ~= reach or reach <= 0 or reach > 500) then reach = nil end
+        return at, reach
+    end
     local function RemoteRefill(station,need,report)
         if remoteRefillBusy or os.clock()<remoteRefillNextAt then return false end
         if not station or not station.Parent then report("Refill station not replicated"); return false end
@@ -5274,68 +5349,78 @@ do
         local root=char and char:FindFirstChild("HumanoidRootPart")
         local stationPos=PosOf(station)
         if not root or not stationPos then report("Waiting for character / station position"); return false end
+        local refillsBefore=RefillsLeft()
+        if refillsBefore~=nil and refillsBefore<=0 then
+            remoteRefillNextAt=os.clock()+10
+            report("No Refills left - not leaving your spot")
+            return false
+        end
         remoteRefillBusy=true; remoteRefillNextAt=os.clock()+10
         Farm.Refilling=true
         SH.Crumb("remote refill: start")
         local home=root.CFrame
-        local function Snapshot() return { need=need(), gas=(ReadGas()), refills=RefillsLeft() } end
-        local before=Snapshot()
-        local function Worked()
-            local now=Snapshot()
-            if before.need and not now.need then return true end
-            if before.gas and now.gas and now.gas>before.gas then return true end
-            if before.refills and now.refills and now.refills<before.refills then return true end
-            return false
-        end
-        local ladder={}
-        if Farm.RefillReach then ladder[1]=Farm.RefillReach end
-        for _,d in ipairs(REFILL_LADDER) do
-            if not Farm.RefillReach or d<Farm.RefillReach then ladder[#ladder+1]=d end
-        end
-        local away=Vector3.new(home.Position.X-stationPos.X,0,home.Position.Z-stationPos.Z)
-        away=away.Magnitude>1 and away.Unit or Vector3.new(1,0,0)
-        local pinned=nil
-        local pin=game:GetService("RunService").Heartbeat:Connect(function()
-            if pinned and root.Parent then
-                root.CFrame=CFrame.new(pinned)*home.Rotation
-                pcall(function() root.AssemblyLinearVelocity=Vector3.zero; root.AssemblyAngularVelocity=Vector3.zero end)
-            end
-        end)
-        local reached,tried=nil,{}
+        local pinned,pin=nil,nil
+        local confirmed,moved,stand,reach=false,false,nil,nil
         local ok,err=pcall(function()
-            for _,dist in ipairs(ladder) do
-                if not Alive() or not root.Parent then return end
-                tried[#tried+1]=dist
-                pinned=stationPos+away*math.sqrt(math.max(dist*dist-9,0))+Vector3.new(0,3,0) -- 3 studs up, so the 3D distance to the station is exactly `dist`
-                pcall(function() LocalPlayer:RequestStreamAroundAsync(pinned,0.5) end)
-                root.CFrame=CFrame.new(pinned)*home.Rotation
-                task.wait(0.2) -- let the new position reach the server before asking
-                post:FireServer("Attacks","Reload",station)
-                local untilAt=os.clock()+1.6
-                while Alive() and os.clock()<untilAt do
-                    if Worked() then reached=dist; return end
-                    task.wait(0.15)
-                end
+            local refPos
+            refPos,reach=Farm.RefillAnchor(station,stationPos)
+            stand=Farm.RefillStand or (reach and math.max(4,reach*0.75)) or 10
+            local before={ need=need(), gas=(ReadGas()), refills=RefillsLeft() }
+            local function Worked()
+                local now={ need=need(), gas=(ReadGas()), refills=RefillsLeft() }
+                if before.need and not now.need then return true end
+                if before.gas and now.gas and now.gas>before.gas then return true end
+                if before.refills and now.refills and now.refills<before.refills then return true end
+                return false
+            end
+            local toHome=home.Position-refPos
+            if toHome.Magnitude>stand+0.5 then
+                local target=refPos+toHome.Unit*stand
+                pinned=target
+                pin=game:GetService("RunService").Heartbeat:Connect(function()
+                    if pinned and root.Parent then
+                        root.CFrame=CFrame.new(pinned)*home.Rotation
+                        pcall(function() root.AssemblyLinearVelocity=Vector3.zero; root.AssemblyAngularVelocity=Vector3.zero end)
+                    end
+                end)
+                task.spawn(pcall,function() LocalPlayer:RequestStreamAroundAsync(target,0.5) end)
+                moved=true
+                root.CFrame=CFrame.new(target)*home.Rotation
+                task.wait(0.25) -- let the new position reach the server before asking
+            end
+            post:FireServer("Attacks","Reload",station)
+            local untilAt=os.clock()+1.5
+            while Alive() and os.clock()<untilAt do
+                if Worked() then confirmed=true return end
+                task.wait(0.1)
             end
         end)
+        -- one cleanup path, whatever happened above
         pinned=nil
-        pin:Disconnect()
+        if pin then pin:Disconnect() end
         if root.Parent then
             pcall(function()
-                root.CFrame=home
+                if moved then root.CFrame=home end
                 root.AssemblyLinearVelocity=Vector3.zero
             end)
         end
         Farm.Refilling=false; remoteRefillBusy=false
-        if reached then
-            Farm.RefillReach=reached
-            print(("[SmoothHub][Refill] refilled from %d studs away (farthest rung that worked)"):format(reached))
+        local standTxt=stand and ("%d"):format(math.floor(stand+0.5)) or "?"
+        local reachTxt=reach and ("%d"):format(math.floor(reach+0.5)) or "unknown"
+        local message
+        if not ok then
+            message="Refill error: "..tostring(err)
+        elseif confirmed then
+            Farm.RefillStand=stand
+            message=moved and ("Refilled from %s studs (prompt reach %s)"):format(standTxt,reachTxt) or "Refilled without moving"
+            print("[SmoothHub][Refill] "..message)
+        else
+            if stand then Farm.RefillStand=math.max(4,stand*0.6) end
+            message=("Not confirmed from %s studs (prompt reach %s) - next trip stands closer"):format(standTxt,reachTxt)
         end
-        report(not ok and ("Refill error: "..tostring(err))
-            or (reached and ("Refilled from %d studs away"):format(reached)
-            or ("No refill at any distance (tried %s studs)"):format(table.concat(tried,"/"))))
-        SH.Crumb("remote refill: "..(reached and ("ok at "..reached) or "no effect"))
-        return reached~=nil
+        report(message)
+        SH.Crumb("remote refill: "..message)
+        return ok and confirmed
     end
     local function DoRefill()
         local root=LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
