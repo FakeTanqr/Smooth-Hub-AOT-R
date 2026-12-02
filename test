@@ -3460,7 +3460,7 @@ do
     AddFarmSlider(MainForm, function(v) return "Set Start Farm ( " .. v .. "s )" end,
         "Wait after spawning before farming. 0 = start right away.", "StartDelay", "OnStartDelay")
     AddFarmSlider(MainForm, function(v) return "Fly Height ( " .. v .. " studs )" end,
-        "How high you hover above the map center (150-500). Higher is safer.", "FlyHeight", "OnFlyHeight")
+        "Thunder Spears: how high you fly above the titan (150-500). Blades / Clear Wave lift a fixed 280 studs from where you stand and bob 200 up and down.", "FlyHeight", "OnFlyHeight")
     AddFarmSlider(MainForm, function(v) return "Attack Speed ( " .. v .. " )" end,
         "0 = slowest, 5 = fastest. Lower it if your ping climbs.", "AttackSpeed", nil)
     -- [hidden] AddFarmSlider(MainForm, function(v) return "Thunder Spears Range ( " .. v .. " studs )" end,
@@ -4335,72 +4335,138 @@ do
         return groundCache.y
     end
     Farm.MoveStatus = "Idle"
-    local HV = { last = nil, lastAt = 0, snaps = 0, snapMax = 0 }   -- hover measurement: did the game move you away from where we put you?
+    -- ===== Hover movement, ported from the working reference script =====
+    -- Blades / Clear Wave: no teleporting and no trip to a map centre. The reference lifts you Farm.SafeLift studs straight up from where
+    -- you stand, then bobs Farm.StayHeight studs up and back down (Farm.StayTime seconds per leg) while titans are alive. The ONLY thing it
+    -- writes is AssemblyLinearVelocity = (0, +-speed, 0), so you are always moving through the air.
+    -- Thunder Spears: the reference flies above the nearest titan's nape (FlyHeight plus a small orbit): CFrame steps, velocity zeroed.
+    Farm.StayHeight, Farm.StayTime, Farm.SafeLift = 200, 0.55, 280
+    local HV = { cur = nil, leg = nil, scanAt = -math.huge, hasTitans = false, lastCmd = nil, over = 0, frames = 0, cycles = 0, ts = nil, tsAt = -math.huge, orbit = 0 }
     local lastChar, readyAt = nil, 0
     task.spawn(function()
+        local LEG_TEXT = { lift = "Lifting off", settle = "Settling into the band", up = "Bobbing up", down = "Bobbing down" }
+        local function Stop(root)
+            pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
+        end
+        local function Climb(root, vy)
+            pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, vy, 0) end)
+            HV.lastCmd = vy
+        end
+        -- one vertical leg: speed = nominal distance / StayTime, ends within 1.5 studs of the goal or after 3x StayTime (same as the reference)
+        local function NewLeg(kind, fromY, toY, stayT)
+            return { kind = kind, to = toY, sign = (toY > fromY) and 1 or -1, speed = math.abs(toY - fromY) / stayT, t0 = os.clock(), tmo = stayT * 3 }
+        end
         while Alive() do
             local dt = RunService.Heartbeat:Wait()
             local okMove, errMove = pcall(function()
-            local root, char = MyRoot()
-            if not root or not FarmActive() then HV.last = nil end
-            if char ~= lastChar then
-                lastChar = char
-                HV.snaps, HV.snapMax = 0, 0
-                Farm.CharSpawnAt = os.clock()
-                readyAt = os.clock() + (Cfg.StartDelay or 0)
-            end
-            if not FarmActive() then
-                Farm.MoveStatus = (Cfg.AutoFarm or Cfg.AutoFarmThunder or (Cfg.AutoClearWave and SH.PlayOn())) and "Paused" or "Idle"
-            elseif not root then
-                Farm.MoveStatus = "Waiting for character"
-            elseif os.clock() < readyAt then
-                Farm.MoveStatus = "Start delay"
-            elseif Farm.BossBlock() then
-                Farm.MoveStatus = "Waiting for boss"
-                pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
-            else
-                local center = Farm.MapCenter()
-                local gx, gz, gy, label
-                if center then
-                    gx, gz, label = center.X, center.Z, "map center"
-                    gy = Farm.HoverGroundY(center.Y)
-                else
-                    -- map centre not known yet (map parts not streamed in, no titans yet): rise straight up from here
-                    -- instead of standing still, and keep looking for the centre
-                    gx, gz, label = root.Position.X, root.Position.Z, "spot (map center not found yet)"
-                    gy = Farm.HoverGroundY(nil) or Farm.GroundBelow(root.Position)
+                local root, char = MyRoot()
+                if char ~= lastChar then
+                    lastChar = char
+                    HV.cur, HV.leg, HV.lastCmd, HV.ts = nil, nil, nil, nil
+                    HV.over, HV.frames, HV.cycles = 0, 0, 0
+                    Farm.CharSpawnAt = os.clock()
+                    readyAt = os.clock() + (Cfg.StartDelay or 0)
                 end
-                if not gy then
-                    Farm.MoveStatus = "Finding ground"
-                    pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
+                local want = Cfg.AutoFarm or Cfg.AutoFarmThunder or (Cfg.AutoClearWave and SH.PlayOn())
+                if not FarmActive() then
+                    HV.leg, HV.lastCmd = nil, nil   -- refill / NPC / loot trips move you themselves: don't fight them
+                    Farm.MoveStatus = want and "Paused" or "Idle"
+                elseif not root then
+                    Farm.MoveStatus = "Waiting for character"
+                elseif os.clock() < readyAt then
+                    Farm.MoveStatus = "Start delay"
+                elseif Farm.BossBlock() then
+                    HV.leg, HV.lastCmd = nil, nil
+                    Farm.MoveStatus = "Waiting for boss"
+                    Stop(root)
+                elseif Cfg.AutoFarmThunder then
+                    -- ---- Thunder Spears: fly above the nearest titan (kept until it dies) ----
+                    HV.leg, HV.lastCmd, HV.cur = nil, nil, nil
+                    local target = HV.ts
+                    if target and not TitanAlive(target) then target = nil end
+                    if not target and os.clock() - HV.tsAt > 0.4 then
+                        HV.tsAt = os.clock()
+                        local best, bestD = nil, math.huge
+                        for _, nape in ipairs(EveryNape()) do
+                            local d = (nape.Position - root.Position).Magnitude
+                            if d < bestD then best, bestD = nape, d end
+                        end
+                        target = best and best.Parent and best.Parent.Parent and best.Parent.Parent.Parent or nil
+                    end
+                    HV.ts = target
+                    local nape = target and NapeOf(target)
+                    if nape then
+                        HV.orbit = (HV.orbit + 1.6 * dt) % (math.pi * 2)
+                        local off = Vector3.new(0, math.max(Cfg.FlyHeight or 150, 0), 0)
+                            + Vector3.new(math.cos(HV.orbit) * 14, math.sin(HV.orbit * 2) * 5, math.sin(HV.orbit) * 14)
+                        local diff = (nape.Position + off) - root.Position
+                        local dist = diff.Magnitude
+                        Stop(root)
+                        if dist > 1 then
+                            local p = root.Position + diff.Unit * math.min((Cfg.FlySpeed or 600) * dt, dist)
+                            if dist <= ARRIVE_DIST then
+                                root.CFrame = CFrame.lookAt(p, Vector3.new(nape.Position.X, p.Y, nape.Position.Z))
+                            else
+                                root.CFrame = CFrame.new(p)
+                            end
+                        end
+                        Farm.MoveStatus = (dist <= ARRIVE_DIST) and "Attacking (above titan)" or ("Flying to titan (" .. math.floor(dist) .. ")")
+                        Farm.HoverInfo = ("Thunder Spears | %d studs from the point above the nearest titan"):format(math.floor(dist))
+                    else
+                        Stop(root)
+                        Farm.MoveStatus = "Searching for titans"
+                        Farm.HoverInfo = "Thunder Spears | no titan to fly to"
+                    end
                 else
-                    local goal = Vector3.new(gx, gy, gz) + Vector3.new(0, math.max(Cfg.FlyHeight or 150, 0), 0)
+                    -- ---- Blades / Clear Wave: lift, then bob (velocity only) ----
+                    HV.ts = nil
                     local pos = root.Position
-                    local diff = goal - pos
-                    local dist = diff.Magnitude
-                    if HV.last and os.clock() - HV.lastAt < 0.5 then
-                        local off = (pos - HV.last).Magnitude
-                        if off > 4 then HV.snaps = HV.snaps + 1; HV.snapMax = math.max(HV.snapMax, off) end
+                    if HV.lastCmd then   -- did the game override the velocity we set last frame?
+                        HV.frames = HV.frames + 1
+                        local real = root.AssemblyLinearVelocity.Y
+                        if math.abs(real - HV.lastCmd) > math.abs(HV.lastCmd) * 0.5 then HV.over = HV.over + 1 end
+                        HV.lastCmd = nil
                     end
-                    if dist > 80 and os.clock() - (Farm.HoverStreamAt or 0) > 2 then
-                        -- far leg: ask the engine to stream the area around the hover point (StreamingEnabled maps)
-                        Farm.HoverStreamAt = os.clock()
-                        task.spawn(pcall, function() LocalPlayer:RequestStreamAroundAsync(goal, 0.5) end)
+                    local now = os.clock()
+                    if now - HV.scanAt > 0.25 then
+                        HV.scanAt = now
+                        HV.hasTitans = #EveryNape() > 0
                     end
-                    local step = math.min((Cfg.FlySpeed or 600) * dt, dist)
-                    local nextPos = (dist < 0.5 or dist <= step) and goal or (pos + diff.Unit * step)
-                    -- the CFrame is written every frame, also while holding, so gravity can't pull you off the hover point
-                    root.CFrame = CFrame.new(nextPos) * root.CFrame.Rotation
-                    pcall(function()
-                        root.AssemblyLinearVelocity = Vector3.zero
-                        root.AssemblyAngularVelocity = Vector3.zero
-                    end)
-                    HV.last, HV.lastAt = nextPos, os.clock()
-                    Farm.HoverInfo = ("goal %d,%d,%d | %d studs to go | center from %s | pushed away %d times (max %d studs)"):format(
-                        math.floor(goal.X), math.floor(goal.Y), math.floor(goal.Z), math.floor(dist), tostring(Farm.MapCenterSrc or "-"), HV.snaps, math.floor(HV.snapMax))
-                    Farm.MoveStatus = (dist <= ARRIVE_DIST) and ("Holding " .. label) or ("Flying to " .. label .. " (" .. math.floor(dist) .. ")")
+                    local reloading = Farm.BladesBusy and Farm.BladesBusy()
+                    if not HV.hasTitans or reloading then
+                        HV.leg = nil
+                        Stop(root)
+                        Farm.MoveStatus = reloading and "Reloading (holding)" or "No titans (holding)"
+                    else
+                        local lift, stayH = math.max(Farm.SafeLift or 0, 0), Farm.StayHeight or 200
+                        local stayT = math.max(Farm.StayTime or 0.55, 0.05)
+                        if not HV.cur or pos.Y < HV.cur - 8 or pos.Y > HV.cur + lift + stayH + 30 then
+                            HV.cur, HV.leg = pos.Y, nil   -- first frame, or you were knocked out of the band: lift again from here
+                        end
+                        local top = HV.cur + lift
+                        if not HV.leg then
+                            if pos.Y < top - 3 then HV.leg = NewLeg("lift", pos.Y, top, stayT)
+                            elseif pos.Y > top + 3 then HV.leg = NewLeg("settle", pos.Y, top, stayT)
+                            else HV.leg = NewLeg("up", top, top + stayH, stayT) end
+                        end
+                        local leg = HV.leg
+                        if (leg.to - pos.Y) * leg.sign <= 1.5 or now - leg.t0 > leg.tmo then
+                            if leg.kind == "up" then
+                                HV.leg = NewLeg("down", top + stayH, top, stayT)
+                                Climb(root, HV.leg.sign * HV.leg.speed)
+                            else
+                                Stop(root)
+                                if leg.kind == "down" then HV.cycles = HV.cycles + 1 end
+                                HV.leg = nil
+                            end
+                        else
+                            Climb(root, leg.sign * leg.speed)
+                        end
+                        Farm.MoveStatus = LEG_TEXT[HV.leg and HV.leg.kind or ""] or "Holding the band"
+                        Farm.HoverInfo = ("%d studs above start (band +%d..+%d) | bob cycles %d | velocity overridden by the game %d/%d frames"):format(
+                            math.floor(pos.Y - HV.cur), math.floor(lift), math.floor(lift + stayH), HV.cycles, HV.over, HV.frames)
+                    end
                 end
-            end
             end)
             if not okMove then Farm.MoveStatus = "Hover error: " .. tostring(errMove); warn(Farm.MoveStatus) end
             do -- last-action breadcrumb: only when the hover state really changes (digits ignored)
