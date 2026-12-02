@@ -1,8 +1,3 @@
--- Remote-only Auto Farm update, based on the supplied original source.
--- Main/hub first-launch toggles OFF; versioned automatic session saving.
--- Official Cascade latest endpoint retained. Runtime download still required.
--- Local nape expansion >=35 studs. No infinite reach or flight-follow added.
--- Static review only. Local hitbox size does not establish server hit acceptance.
 --[[
 	WARNING: Heads up! This script has not been verified by ScriptBlox. Use at your own risk!
 ]]
@@ -53,6 +48,15 @@ function SH.dbg(...) if SH.DEV then print(...) end end
 function SH.Guard(name, fn)
     local ok, err = xpcall(fn, function(e) return tostring(e) .. "\n" .. debug.traceback() end)
     if not ok then warn("[Smooth Hub] block " .. tostring(name) .. " failed to load: " .. tostring(err)) end
+end
+-- last-action breadcrumb: if the client dies, workspace/SmoothHub_lastaction.txt shows the last thing the hub did
+SH.CrumbText, SH.CrumbWritten = "", 0
+function SH.Crumb(text)
+    SH.CrumbText = os.date("%H:%M:%S") .. "  " .. tostring(text)
+    if type(writefile) == "function" and os.clock() - SH.CrumbWritten > 0.2 then
+        SH.CrumbWritten = os.clock()
+        pcall(writefile, "SmoothHub_lastaction.txt", SH.CrumbText)
+    end
 end
 SH.say("Loading Smooth Hub | Attack on Titan Revolution (" .. (IN_MENU and "Lobby" or "In-game") .. ") ...")
 if type(_G.SmoothHubCleanup) == "function" then pcall(_G.SmoothHubCleanup) end
@@ -141,7 +145,7 @@ local Cfg = {
     AutoFarm = false,
     AutoPlay = false,
     AutoClearWave = false,
-    ClearWaveRange = 300,
+    ClearWaveRange = 2000,  -- 2000 (slider max) = whole map, no distance limit
     AutoFarmThunder = false,
     ThunderTargets = 200,   -- Thunder Spears: ไททันต่อการยิงหนึ่งชุด (0 หรือ 200 = ทุกตัว)
     ThunderRange = 10000,   -- Thunder Spears: ยิงเฉพาะไททันที่อยู่ในระยะนี้จากตัวคุณ (สตัด)
@@ -325,7 +329,7 @@ for _, m in ipairs(SH.Memories) do
     Cfg[m.Key] = 5
     FARM_RANGES[m.Key] = { 0, 10 }
 end
-local UiSync = { Defaults = { Cfg = {}, Hub = {} }, Refreshers = {} }
+local UiSync = { Defaults = { Cfg = {}, Hub = {} }, Refreshers = {}, ByKey = {} }
 for key, value in pairs(Cfg) do
     if type(value) == "table" then
         local copy = {}
@@ -339,15 +343,29 @@ function UiSync.Add(fn)
     UiSync.Refreshers[#UiSync.Refreshers + 1] = fn
 end
 function UiSync.Link(control, tbl, key, extra)
-    UiSync.Add(function()
+    local fn = function()
         local want = tbl[key]
         if control.Value ~= want then control.Value = want end
         if extra then extra(control, want) end
-    end)
+    end
+    UiSync.Add(fn)
+    -- also indexed by (table, key): one switch can be re-synced without re-applying every control in the hub
+    local byTbl = UiSync.ByKey[tbl]
+    if not byTbl then byTbl = {} UiSync.ByKey[tbl] = byTbl end
+    local list = byTbl[key]
+    if not list then list = {} byTbl[key] = list end
+    list[#list + 1] = fn
     return control
 end
 function UiSync.Refresh()
     for _, fn in ipairs(UiSync.Refreshers) do pcall(fn) end
+end
+function UiSync.RefreshKeys(tbl, keys)
+    local byTbl = UiSync.ByKey[tbl]
+    if not byTbl then return end
+    for _, key in ipairs(keys) do
+        for _, fn in ipairs(byTbl[key] or {}) do pcall(fn) end
+    end
 end
 local SAVE_DIR = "SmoothHub"
 local LEGACY_PATH = SAVE_DIR .. "/AOTR_Menu_" .. tostring(LocalPlayer.UserId) .. ".json"
@@ -429,7 +447,11 @@ end
 local saveHook = nil
 local saveQueued = false
 local function Save()
-    if SH.SlashFlush then SH.SlashFlush() end
+    -- the 0.25s writer in SH.SlashTrack also flushes the session file, so a burst of switch changes needs one write, not one each
+    if SH.SlashFlush and os.clock() - (SH.SlashFlushedAt or 0) > 0.3 then
+        SH.SlashFlushedAt = os.clock()
+        SH.SlashFlush()
+    end
     if saveQueued then return end
     saveQueued = true
     task.delay(0.4, function()
@@ -1261,6 +1283,10 @@ do
     end
 end
 SH.SlashTrack(Cfg,"Cfg")
+-- SlashTrack sets every boolean to false before restoring the save, so these farming rules are re-asserted here
+Cfg.NoClip = true          -- noclip is part of farming (applied whenever the farm is active)
+Cfg.HitAllParts = false    -- nape only: limbs are never sent
+if Cfg.ClearWaveRange == 300 then Cfg.ClearWaveRange = 2000 end   -- 300 was the old default; 2000 = whole map
 Cfg.JoinDelay = ClampDelay(Cfg.JoinDelay)
 Cfg.MissionJoinDelay = ClampDelay(Cfg.MissionJoinDelay)
 Cfg.RaidJoinDelay = ClampDelay(Cfg.RaidJoinDelay)
@@ -3425,7 +3451,7 @@ do
         local label=row:Right():Label({Text="Off"})
         task.spawn(function()
             while Alive() do
-                pcall(function() label.Text=tostring(Farm.InputStatus or "Starting").."\n"..SH.SlashSaveStatus end)
+                pcall(function() label.Text=tostring(Farm.InputStatus or "Starting").."\n"..SH.SlashSaveStatus.."\nNape guard: "..tostring(Farm.NapeGuard or "starts with the farm") end)
                 task.wait(.5)
             end
         end)
@@ -3763,15 +3789,12 @@ do
     end
     -- 🚦 จำกัดจำนวนคำสั่ง Hitboxes.Register ต่อวินาที กัน remote ท่วมจนปิงพุ่ง (Damage Multiplier x10 + Attack Speed สูง)
     -- เกินงบแล้วจะลดจำนวนรอบคูณลง (ต่ำสุด 1 รอบ = ฟาร์มยังทำงานปกติ) | ปรับ REMOTE_BUDGET ได้, 0 = ไม่จำกัด
-    local REMOTE_BUDGET = 600
-    local budgetStart, budgetUsed = os.clock(), 0
+    local REMOTE_BUDGET = 360 -- Hitboxes.Register calls per second, all titans together. UNCALIBRATED starting value: lower it if ping climbs, raise it if you have headroom
+    local TICK_CAP = 120      -- most Register calls one slash tick may queue (keeps every burst small so the queue drains within a few frames)
     local function Reps(nParts)
-        local now=os.clock()
-        if now-budgetStart>=1 then budgetStart,budgetUsed=now,0 end
-        local n=math.max(nParts,1)
-        local reps=math.max(0,math.min(Mult(),math.floor((REMOTE_BUDGET-budgetUsed)/n)))
-        budgetUsed=budgetUsed+reps*n
-        return reps
+        -- a slash always hits every nape at least once; the damage multiplier only repeats them while the tick stays under TICK_CAP
+        local n = math.max(nParts, 1)
+        return math.clamp(Mult(), 1, math.max(1, math.floor(TICK_CAP / n)))
     end
 
     -- 📦 ตัวส่ง remote เป็นชุด: เข้าคิวก่อน แล้วปล่อยทีละ NET_BATCH คำสั่งต่อเฟรม (เรียงลำดับเดิมทุกคำสั่ง)
@@ -4262,11 +4285,39 @@ do
         end
         return MapCenter.pos or TitanCentroid()
     end
+    -- Hover height is measured from where the titans really stand (median root height), not from whatever roof the
+    -- centre raycast happened to land on. Cached for 1s.
+    local hoverCache = { at = 0, y = nil }
+    function Farm.HoverGroundY(fallback)
+        local now = os.clock()
+        if now - hoverCache.at > 1 then
+            hoverCache.at = now
+            local ys = {}
+            local folder = workspace:FindFirstChild("Titans")
+            for _, t in ipairs(folder and folder:GetChildren() or {}) do
+                if t:IsA("Model") and TitanAlive(t) then
+                    local r = t:FindFirstChild("HumanoidRootPart") or t.PrimaryPart
+                    if r then
+                        local y = r.Position.Y
+                        if y == y and math.abs(y) < 1e5 then ys[#ys + 1] = y end
+                    end
+                end
+            end
+            if #ys > 0 then
+                table.sort(ys)
+                hoverCache.y = ys[math.ceil(#ys / 2)]
+            else
+                hoverCache.y = nil
+            end
+        end
+        return hoverCache.y or fallback
+    end
     Farm.MoveStatus = "Idle"
     local lastChar, readyAt = nil, 0
     task.spawn(function()
         while Alive() do
             local dt = RunService.Heartbeat:Wait()
+            local okMove, errMove = pcall(function()
             local root, char = MyRoot()
             if char ~= lastChar then
                 lastChar = char
@@ -4288,17 +4339,23 @@ do
                     Farm.MoveStatus = "Finding map center"
                     pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
                 else
-                    local goal = center + Vector3.new(0, math.max(Cfg.FlyHeight or 150, 0), 0)
-                    local diff = goal - root.Position
+                    local goal = Vector3.new(center.X, Farm.HoverGroundY(center.Y), center.Z) + Vector3.new(0, math.max(Cfg.FlyHeight or 150, 0), 0)
+                    local pos = root.Position
+                    local diff = goal - pos
                     local dist = diff.Magnitude
-                    pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
-                    if dist > 1 then
-                        local step = math.min((Cfg.FlySpeed or 600) * dt, dist)
-                        root.CFrame = CFrame.new(root.Position + diff.Unit * step) * root.CFrame.Rotation
-                    end
+                    local step = math.min((Cfg.FlySpeed or 600) * dt, dist)
+                    local nextPos = (dist < 0.5 or dist <= step) and goal or (pos + diff.Unit * step)
+                    -- the CFrame is written every frame, also while holding, so gravity can't pull you off the hover point
+                    root.CFrame = CFrame.new(nextPos) * root.CFrame.Rotation
+                    pcall(function()
+                        root.AssemblyLinearVelocity = Vector3.zero
+                        root.AssemblyAngularVelocity = Vector3.zero
+                    end)
                     Farm.MoveStatus = (dist <= ARRIVE_DIST) and "Holding map center" or ("Flying to map center (" .. math.floor(dist) .. ")")
                 end
             end
+            end)
+            if not okMove then Farm.MoveStatus = "Hover error: " .. tostring(errMove); warn(Farm.MoveStatus) end
         end
     end)
     end
@@ -4357,6 +4414,30 @@ do
     local function PingMs()
         local ok, v = pcall(function() return StatsSvc.Network.ServerStatsItem["Data Ping"]:GetValue() end)
         return (ok and tonumber(v)) or 0
+    end
+    -- One slash tick = every live nape, once. How often a tick may run is derived from what the client can afford
+    -- (Register calls per second, ping, frame time), so a big wave lowers the tick rate instead of flooding the remote.
+    Farm.Pace = {}
+    do
+        local SPEED_GAP = { [0] = 0.35, [1] = 0.25, [2] = 0.18, [3] = 0.12, [4] = 0.08, [5] = 0.05 }
+        local frameDt = 1 / 60
+        local hb
+        hb = RunService.Heartbeat:Connect(function(dt)
+            if not Alive() then hb:Disconnect() return end
+            frameDt = frameDt * 0.92 + math.min(dt, 0.5) * 0.08
+        end)
+        function Farm.Pace.FrameMs() return frameDt * 1000 end
+        function Farm.Pace.Gap(nTargets, reps)
+            local gap = SPEED_GAP[math.clamp(math.floor(tonumber(Cfg.AttackSpeed) or 3), 0, 5)] or 0.12
+            if PING_BACKOFF then
+                local ping = PingMs()
+                if ping > PING_LIMIT then gap = gap * math.clamp(ping / PING_LIMIT, 1, 4) end
+            end
+            gap = math.max(gap, ((nTargets or 0) * (reps or 1) + 2) / REMOTE_BUDGET)
+            local ms = frameDt * 1000
+            if ms > 33 then gap = gap * math.clamp(ms / 33, 1, 4) end
+            return gap
+        end
     end
     task.spawn(function()
         local partLast = setmetatable({}, { __mode = "k" })
@@ -4442,7 +4523,6 @@ do
     do -- scoped block (keeps the enclosing chunk under the 200-local limit)
     -- ===== Center farm worker: every live nape per slash + real M1 (Blades) =====
     Farm.InputStatus = "Off"
-    local SPEED_GAP = { [0] = 0.35, [1] = 0.25, [2] = 0.18, [3] = 0.12, [4] = 0.08, [5] = 0.05 }
     local expanded = setmetatable({}, { __mode = "k" })
     local function restoreNapes()
         for part, old in pairs(expanded) do
@@ -4458,65 +4538,182 @@ do
         part.Size = Vector3.new(math.max(35, original.X), math.max(35, original.Y), math.max(35, original.Z))
         part.CanCollide = false
     end
-    -- screen point for M1 that is not under the open hub window or the toggle logo
-    local M1_POINTS = { { 0.5, 0.5 }, { 0.5, 0.9 }, { 0.5, 0.1 }, { 0.9, 0.5 }, { 0.9, 0.9 }, { 0.9, 0.1 } }
-    local function M1Point()
-        local cam = workspace.CurrentCamera
-        if not cam then return nil end
-        local vp = cam.ViewportSize
-        local menuOpen = false
-        pcall(function() menuOpen = not Window.Minimized end)
-        local rectPos, rectSize
-        if menuOpen then
-            local ok = pcall(function()
-                local inst = Window.__instance
-                if inst and inst:IsA("GuiObject") then
-                    rectPos = inst.AbsolutePosition + GuiService:GetGuiInset()
-                    rectSize = inst.AbsoluteSize
-                end
-            end)
-            if not ok or not rectPos then return nil end -- menu open but its area is unknown: don't click into it
-        end
-        for _, pt in ipairs(M1_POINTS) do
-            local x, y = vp.X * pt[1], vp.Y * pt[2]
-            local inMenu = rectPos and x >= rectPos.X - 10 and x <= rectPos.X + rectSize.X + 10
-                and y >= rectPos.Y - 10 and y <= rectPos.Y + rectSize.Y + 10
-            if not inMenu and x > 90 then return x, y end
-        end
-        return nil
+
+    -- ---- real M1 click ------------------------------------------------------------------------------------------
+    -- A click is only sent to a screen point that (a) is outside the hub window and the round logo button, (b) has no
+    -- clickable game/Roblox GUI under it, and only while (c) you are not typing, not holding the mouse, and your cursor is
+    -- not on the hub. The cursor is put back where it was after every click. If no free point exists the click is skipped
+    -- (the remote slash still runs) and the reason is shown in the Auto Farm status.
+    local M1 = { busy = false, last = 0, retryAt = 0, point = nil, rectsAt = 0, rects = {}, status = "idle", MARGIN = 36, MIN_GAP = 0.09 }
+    Farm.M1 = M1
+    function M1.ScreenRect(obj)
+        local sg = obj:FindFirstAncestorOfClass("ScreenGui")
+        local inset = (sg and not sg.IgnoreGuiInset) and GuiService:GetGuiInset() or Vector2.zero
+        local p, s = obj.AbsolutePosition + inset, obj.AbsoluteSize
+        local m = M1.MARGIN
+        return p.X - m, p.Y - m, p.X + s.X + m, p.Y + s.Y + m
     end
-    local m1Busy = false
-    local function ClickM1()
-        if m1Busy then return true end
-        if game:GetService("UserInputService"):GetFocusedTextBox() then return false end
-        local x, y = M1Point()
-        if not x then return false end
-        m1Busy = true
+    function M1.HubRects()
+        local now = os.clock()
+        if now - M1.rectsAt < 0.15 then return M1.rects end
+        M1.rectsAt = now
+        local rects = {}
+        local function add(obj)
+            if typeof(obj) == "Instance" and obj:IsA("GuiObject") and obj.Visible and obj.AbsoluteSize.X > 0 and obj.AbsoluteSize.Y > 0 then
+                local x0, y0, x1, y1 = M1.ScreenRect(obj)
+                rects[#rects + 1] = { x0, y0, x1, y1 }
+            end
+        end
+        local open = false
+        pcall(function() open = not Window.Minimized end)
+        if open then pcall(function() add(Window.__instance) end) end
+        for _, getHolder in ipairs({
+            function() return type(gethui) == "function" and gethui() or nil end,
+            function() return game:GetService("CoreGui") end,
+            function() return PlayerGui end,
+        }) do
+            pcall(function()
+                local holder = getHolder()
+                if not holder then return end
+                local toggleGui = holder:FindFirstChild("SmoothHubToggle")   -- the draggable logo button
+                if toggleGui then add(toggleGui:FindFirstChild("Toggle")) end
+                local ask = holder:FindFirstChild("SmoothHubSpinAsk")        -- the Auto Spin question box
+                if ask then for _, c in ipairs(ask:GetChildren()) do add(c) end end
+            end)
+        end
+        M1.rects = rects
+        return rects
+    end
+    function M1.GuiBlocks(x, y)
+        -- GetGuiObjectsAtPosition is checked with and without the top-bar inset, because the two GUI roots disagree on it
+        local inset = GuiService:GetGuiInset()
+        local roots = { PlayerGui }
+        pcall(function() roots[#roots + 1] = game:GetService("CoreGui") end)
+        for _, root in ipairs(roots) do
+            for _, off in ipairs({ Vector2.zero, inset }) do
+                local ok, hits = pcall(function() return root:GetGuiObjectsAtPosition(x - off.X, y - off.Y) end)
+                if ok and type(hits) == "table" then
+                    for _, o in ipairs(hits) do
+                        if o.Visible and (o:IsA("GuiButton") or o:IsA("TextBox") or o.Active) then return true end
+                    end
+                end
+            end
+        end
+        return false
+    end
+    function M1.Pick()
+        local cam = workspace.CurrentCamera
+        if not cam then return nil, "no camera" end
+        local vp = cam.ViewportSize
+        local rects = M1.HubRects()
+        local function free(x, y)
+            for _, r in ipairs(rects) do
+                if x >= r[1] and x <= r[3] and y >= r[2] and y <= r[4] then return false end
+            end
+            return not M1.GuiBlocks(x, y)
+        end
+        if M1.point and free(M1.point.X, M1.point.Y) then return M1.point.X, M1.point.Y end
+        for _, fy in ipairs({ 0.5, 0.4, 0.6, 0.3, 0.7, 0.25, 0.75, 0.15, 0.85 }) do
+            for _, fx in ipairs({ 0.5, 0.6, 0.4, 0.7, 0.3, 0.8, 0.2, 0.9, 0.1 }) do
+                local x, y = vp.X * fx, vp.Y * fy
+                if free(x, y) then
+                    M1.point = Vector2.new(x, y)
+                    return x, y
+                end
+            end
+        end
+        M1.point = nil
+        return nil, "no GUI-free spot on screen"
+    end
+    function M1.Click()
+        local now = os.clock()
+        if M1.busy or now - M1.last < M1.MIN_GAP then return true end
+        if now < M1.retryAt then return false end
+        local UIS = game:GetService("UserInputService")
+        local function skip(why, retryIn)
+            M1.status = why
+            M1.retryAt = now + (retryIn or 0.25)
+            return false
+        end
+        if UIS:GetFocusedTextBox() then return skip("you are typing") end
+        if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return skip("mouse button held") end
+        local mouse = UIS:GetMouseLocation()
+        for _, r in ipairs(M1.HubRects()) do
+            if mouse.X >= r[1] and mouse.X <= r[3] and mouse.Y >= r[2] and mouse.Y <= r[4] then return skip("cursor is on the hub") end
+        end
+        local x, y, why = M1.Pick()
+        if not x then return skip(why or "no free spot", 0.6) end
+        M1.busy, M1.last, M1.status = true, now, "ok"
         task.spawn(function()
             pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1) end)
             task.wait(0.03)
             pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1) end)
-            m1Busy = false
+            if UIS.MouseBehavior == Enum.MouseBehavior.Default then
+                pcall(function() VirtualInputManager:SendMouseMoveEvent(mouse.X, mouse.Y, game) end)
+            end
+            M1.busy = false
         end)
         return true
     end
+    Farm.ClickM1 = M1.Click
+
+    -- ---- nape-only guard -------------------------------------------------------------------------------------------
+    -- Our own slashes only ever carry a titan's Nape (OnlyNapes + NetPush). The real M1 click makes the GAME send its own
+    -- Hitboxes.Register for whatever its blade touched, so while a farm mode is on those calls are checked as well and
+    -- anything that is not a titan's Nape is dropped before it reaches the server. The check uses property reads only
+    -- (no method calls), so it cannot disturb the namecall state it runs inside. Installed once, when a farm mode first runs.
+    function Farm.EnsureNapeGuard()
+        if Farm.NapeGuardInstalled then return end
+        Farm.NapeGuardInstalled = true
+        if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+            Farm.NapeGuard = "unavailable (executor has no hookmetamethod / getnamecallmethod)"
+            return
+        end
+        local function IsNape(part)
+            local ok, res = pcall(function()
+                if typeof(part) ~= "Instance" or part.Name ~= "Nape" then return false end
+                local hit = part.Parent
+                if not hit or hit.Name ~= "Hit" then return false end
+                local boxes = hit.Parent
+                if not boxes or boxes.Name ~= "Hitboxes" then return false end
+                local titan = boxes.Parent
+                local folder = titan and titan.Parent
+                return folder ~= nil and folder.Name == "Titans" and folder.Parent == workspace
+            end)
+            return ok and res == true
+        end
+        local isOurs = type(checkcaller) == "function" and checkcaller or function() return false end
+        local wrap = type(newcclosure) == "function" and newcclosure or function(f) return f end
+        local old
+        local ok, err = pcall(function()
+            old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+                local method = getnamecallmethod()
+                if method == "FireServer" and Alive() and (Cfg.AutoFarm or Cfg.AutoFarmThunder or Cfg.AutoClearWave) and not isOurs() then
+                    local a1, a2, a3 = ...
+                    if a1 == "Hitboxes" and a2 == "Register" and not IsNape(a3) then
+                        Farm.NapeBlocked = (Farm.NapeBlocked or 0) + 1
+                        return
+                    end
+                end
+                return old(self, ...)
+            end))
+        end)
+        Farm.NapeGuard = ok and "active (non-nape hits from the game's own swings are dropped)" or ("failed: " .. tostring(err))
+    end
+
     task.spawn(function()
-        local enlargeAt = 0
+        local enlargeAt, lastN, lastReps = 0, 0, 1
         while Alive() do
-            local gap = SPEED_GAP[math.clamp(math.floor(tonumber(Cfg.AttackSpeed) or 3), 0, 5)] or 0.12
-            if PING_BACKOFF then
-                local ping = PingMs()
-                if ping > PING_LIMIT then gap = gap * math.clamp(ping / PING_LIMIT, 1, 4) end
-            end
-            task.wait(gap)
+            task.wait(Farm.Pace.Gap(lastN, lastReps))
             local ok, err = pcall(function()
                 if not (Cfg.AutoFarm or Cfg.AutoFarmThunder) then
-                    restoreNapes(); Farm.InputStatus = "Off"; B.Status = "Off"; B.Target = nil; return
+                    restoreNapes(); Farm.InputStatus = "Off"; B.Status = "Off"; B.Target = nil; lastN = 0; return
                 end
                 if not Farm.CanUseHere() then Farm.InputStatus = "Waiting for playable map"; return end
                 if not MyRoot() then Farm.InputStatus = "Waiting for living character"; return end
                 if not FarmActive() then Farm.InputStatus = "Paused (refill / NPC / loot / fail safe / cannon)"; B.Status = "Paused"; return end
                 if Farm.BossBlock() then Farm.InputStatus = tostring(Farm.BossStatus or "Waiting for boss"); B.Status = "Waiting for boss"; return end
+                Farm.EnsureNapeGuard()
                 local napes = SafeFilter(EveryNape())
                 if os.clock() >= enlargeAt then
                     enlargeAt = os.clock() + 1
@@ -4524,19 +4721,21 @@ do
                 end
                 if #napes == 0 then
                     B.Target = nil
+                    lastN = 0
                     Farm.InputStatus = Farm.MoveStatus .. ((SafeLeft() > 0) and (" | Safe Time: holding last titan (" .. math.ceil(SafeLeft()) .. "s)") or " | no live titans")
                     B.Status = Farm.InputStatus
                     return
                 end
                 local first = napes[1]
                 B.Target = first and first.Parent and first.Parent.Parent and first.Parent.Parent.Parent or nil
+                lastN, lastReps = #napes, Reps(#napes)
                 if NetPending() > NET_QUEUE_MAX - 200 then Farm.InputStatus = "Waiting for network queue"; return end
                 local sent, m1
                 if Cfg.AutoFarmThunder then
                     sent = Spear(napes)
                 else
                     if Farm.BladesBusy and Farm.BladesBusy() then Farm.InputStatus = "Waiting for blade reload"; B.Status = "Reloading"; return end
-                    m1 = ClickM1()
+                    m1 = M1.Click()
                     sent = Slash(napes)
                 end
                 Farm.InputStatus = ("%s | %s: %d titans %s%s"):format(
@@ -4544,7 +4743,7 @@ do
                     Cfg.AutoFarmThunder and "Spears" or "Blades",
                     #napes,
                     sent and "hit" or "not sent (ammo/remote/budget)",
-                    Cfg.AutoFarmThunder and "" or (m1 and " | M1" or " | M1 skipped"))
+                    Cfg.AutoFarmThunder and "" or (m1 and " | M1" or (" | M1 off: " .. tostring(M1.status))))
                 B.Status = Farm.InputStatus
             end)
             if not ok then Farm.InputStatus = "Farm error: " .. tostring(err); B.Status = Farm.InputStatus; warn(Farm.InputStatus); task.wait(1) end
@@ -4562,68 +4761,75 @@ do
         end
     end
     task.spawn(function()
-        local partLast = setmetatable({}, { __mode = "k" })
+        local lastN, lastReps = 0, 1
         while Alive() do
-            task.wait(ATTACK_GAP[Cfg.AttackSpeed or 0] or 0.4)
-            if not (Cfg.AutoClearWave and SH.PlayOn()) then
-                Farm.ClearWaveStatus = (Cfg.AutoClearWave and "Waiting for Auto Play") or "Off"
-            elseif not Farm.CanUseHere() then
-                Farm.ClearWaveStatus = "Waiting for wave mode"
-            elseif Farm.BossBlock() then
-                Farm.ClearWaveStatus = "Waiting for boss"
-            elseif Farm.FailSafeActive then
-                Farm.ClearWaveStatus = "Paused (Fail Safe is losing on purpose)"
-            elseif Farm.Refilling then
-                Farm.ClearWaveStatus = "Paused (refilling)"
-            elseif Farm.BladesBusy and Farm.BladesBusy() then
-                Farm.ClearWaveStatus = "Reloading blades"
-            else
-                local root = MyRoot()
-                local folder = workspace:FindFirstChild("Titans")
-                if not root then
-                    Farm.ClearWaveStatus = "Waiting for character"
-                elseif not folder then
-                    Farm.ClearWaveStatus = "No titans yet"
+            task.wait(Farm.Pace.Gap(lastN, lastReps))
+            local okLoop, errLoop = pcall(function()
+                if not (Cfg.AutoClearWave and SH.PlayOn()) then
+                    Farm.ClearWaveStatus = (Cfg.AutoClearWave and "Waiting for Auto Play") or "Off"
+                elseif not Farm.CanUseHere() then
+                    Farm.ClearWaveStatus = "Waiting for wave mode"
+                elseif Farm.BossBlock() then
+                    Farm.ClearWaveStatus = "Waiting for boss"
+                elseif Farm.FailSafeActive then
+                    Farm.ClearWaveStatus = "Paused (Fail Safe is losing on purpose)"
+                elseif Farm.Refilling then
+                    Farm.ClearWaveStatus = "Paused (refilling)"
+                elseif Farm.BladesBusy and Farm.BladesBusy() then
+                    Farm.ClearWaveStatus = "Reloading blades"
                 else
-                    local range = Cfg.ClearWaveRange or 300
-                    local best, bestD, alive = nil, math.huge, 0
-                    for _, t in ipairs(folder:GetChildren()) do
-                        if t:IsA("Model") and TitanAlive(t) then
-                            alive += 1
-                            local nape = NapeOf(t)
-                            if nape then
-                                local d = (nape.Position - root.Position).Magnitude
-                                if d <= range and d < bestD then best, bestD = t, d end
-                            end
-                        end
-                    end
-                    if not best then
-                        Farm.ClearWaveStatus = (alive == 0) and "No titans alive" or ("No titan in range (%d alive)"):format(alive)
+                    local root = MyRoot()
+                    local folder = workspace:FindFirstChild("Titans")
+                    if not root then
+                        Farm.ClearWaveStatus = "Waiting for character"
+                    elseif not folder then
+                        Farm.ClearWaveStatus = "No titans yet"
                     else
-                        local list = {}
-                        for _, part in ipairs(SafeFilter(NapesAround(best))) do
-                            if (part.Position - root.Position).Magnitude <= range then list[#list + 1] = part end
-                        end
-                        if #list > 0 then
-                            Slash(list)
-                            Farm.ClearWaveStatus = ("Clearing: hitting %d titan(s) in range (%d alive)"):format(#list, alive)
-                            if Cfg.HitAllParts and SafeLeft() <= 0 then
-                                local hit = HitParts(best)
-                                local cd = math.max(Cfg.PartCooldown or 7, 4)
-                                for _, name in ipairs(OTHER_PARTS) do
-                                    local part = hit and hit:FindFirstChild(name)
-                                    if part and part:IsA("BasePart") and os.clock() - (partLast[part] or 0) >= cd
-                                        and (part.Position - root.Position).Magnitude <= range then
-                                        partLast[part] = os.clock()
-                                        Slash(part)
-                                    end
+                        Farm.EnsureNapeGuard()
+                        -- slider at its max (2000) = whole map: no distance limit at all
+                        local setRange = Cfg.ClearWaveRange or 2000
+                        local range = setRange >= 2000 and math.huge or setRange
+                        local best, bestD, alive = nil, math.huge, 0
+                        for _, t in ipairs(folder:GetChildren()) do
+                            if t:IsA("Model") and TitanAlive(t) then
+                                alive += 1
+                                local nape = NapeOf(t)
+                                if nape then
+                                    local d = (nape.Position - root.Position).Magnitude
+                                    if d <= range and d < bestD then best, bestD = t, d end
                                 end
                             end
+                        end
+                        if not best then
+                            lastN = 0
+                            Farm.ClearWaveStatus = (alive == 0) and "No titans alive" or ("No titan in range (%d alive)"):format(alive)
                         else
-                            Farm.ClearWaveStatus = "Holding the last titan (Safe Time)"
+                            local list = {}
+                            for _, part in ipairs(SafeFilter(NapesAround(best))) do
+                                if (part.Position - root.Position).Magnitude <= range then list[#list + 1] = part end
+                            end
+                            if #list > 0 then
+                                lastN, lastReps = #list, Reps(#list)
+                                if NetPending() > NET_QUEUE_MAX - 200 then
+                                    Farm.ClearWaveStatus = "Waiting for network queue"
+                                else
+                                    local m1 = Farm.ClickM1 and Farm.ClickM1()
+                                    Slash(list)
+                                    Farm.ClearWaveStatus = ("Clearing: hitting %d titan(s) (%d alive)%s"):format(#list, alive,
+                                        m1 and " | M1" or (" | M1 off: " .. tostring(Farm.M1 and Farm.M1.status or "n/a")))
+                                end
+                            else
+                                lastN = 0
+                                Farm.ClearWaveStatus = "Holding the last titan (Safe Time)"
+                            end
                         end
                     end
                 end
+            end)
+            if not okLoop then
+                Farm.ClearWaveStatus = "Clear Wave error: " .. tostring(errLoop)
+                warn(Farm.ClearWaveStatus)
+                task.wait(1)
             end
         end
     end)
@@ -4634,7 +4840,7 @@ do
             if ncStepped then ncStepped:Disconnect() end
             return
         end
-        if not Cfg.NoClip or not FarmActive() then return end
+        if not FarmActive() then return end   -- farming always runs noclipped, whatever the saved NoClip switch says
         local _, char = MyRoot()
         if not char then return end
         if char ~= ncChar then
@@ -5053,31 +5259,83 @@ do
         end
         return nil,nil
     end
+    -- Remote refill has a reach limit enforced by the server. Its size is NOT known here, so it is measured at runtime:
+    -- stand off the station at each distance below (farthest first), fire the refill, and keep the farthest one that
+    -- really refilled in Farm.RefillReach. The ladder is a search grid, not a claim about the game's rule.
+    local REFILL_LADDER = { 140, 110, 85, 65, 48, 34, 22, 12, 5 }
+    Farm.RefillReach = nil
     local function RemoteRefill(station,need,report)
         if remoteRefillBusy or os.clock()<remoteRefillNextAt then return false end
         if not station or not station.Parent then report("Refill station not replicated"); return false end
         local post
         pcall(function() post=ReplicatedStorage.Assets.Remotes:FindFirstChild("POST") end)
         if not post or not post:IsA("RemoteEvent") then report("Refill RemoteEvent unavailable"); return false end
+        local char=LocalPlayer.Character
+        local root=char and char:FindFirstChild("HumanoidRootPart")
+        local stationPos=PosOf(station)
+        if not root or not stationPos then report("Waiting for character / station position"); return false end
         remoteRefillBusy=true; remoteRefillNextAt=os.clock()+10
         Farm.Refilling=true
-        local beforeGas=ReadGas()
-        local neededBefore=need()
-        local ok,err=pcall(function()
-            post:FireServer("Attacks","Reload",station)
-        end)
-        local confirmed=false
-        if ok then
-            local untilAt=os.clock()+4
-            while Alive() and os.clock()<untilAt do
-                local gas=ReadGas()
-                if (neededBefore and not need()) or (beforeGas and gas and gas>beforeGas) then confirmed=true; break end
-                task.wait(.2)
+        SH.Crumb("remote refill: start")
+        local home=root.CFrame
+        local function Snapshot() return { need=need(), gas=(ReadGas()), refills=RefillsLeft() } end
+        local before=Snapshot()
+        local function Worked()
+            local now=Snapshot()
+            if before.need and not now.need then return true end
+            if before.gas and now.gas and now.gas>before.gas then return true end
+            if before.refills and now.refills and now.refills<before.refills then return true end
+            return false
+        end
+        local ladder={}
+        if Farm.RefillReach then ladder[1]=Farm.RefillReach end
+        for _,d in ipairs(REFILL_LADDER) do
+            if not Farm.RefillReach or d<Farm.RefillReach then ladder[#ladder+1]=d end
+        end
+        local away=Vector3.new(home.Position.X-stationPos.X,0,home.Position.Z-stationPos.Z)
+        away=away.Magnitude>1 and away.Unit or Vector3.new(1,0,0)
+        local pinned=nil
+        local pin=game:GetService("RunService").Heartbeat:Connect(function()
+            if pinned and root.Parent then
+                root.CFrame=CFrame.new(pinned)*home.Rotation
+                pcall(function() root.AssemblyLinearVelocity=Vector3.zero; root.AssemblyAngularVelocity=Vector3.zero end)
             end
+        end)
+        local reached,tried=nil,{}
+        local ok,err=pcall(function()
+            for _,dist in ipairs(ladder) do
+                if not Alive() or not root.Parent then return end
+                tried[#tried+1]=dist
+                pinned=stationPos+away*math.sqrt(math.max(dist*dist-9,0))+Vector3.new(0,3,0) -- 3 studs up, so the 3D distance to the station is exactly `dist`
+                pcall(function() LocalPlayer:RequestStreamAroundAsync(pinned,0.5) end)
+                root.CFrame=CFrame.new(pinned)*home.Rotation
+                task.wait(0.2) -- let the new position reach the server before asking
+                post:FireServer("Attacks","Reload",station)
+                local untilAt=os.clock()+1.6
+                while Alive() and os.clock()<untilAt do
+                    if Worked() then reached=dist; return end
+                    task.wait(0.15)
+                end
+            end
+        end)
+        pinned=nil
+        pin:Disconnect()
+        if root.Parent then
+            pcall(function()
+                root.CFrame=home
+                root.AssemblyLinearVelocity=Vector3.zero
+            end)
         end
         Farm.Refilling=false; remoteRefillBusy=false
-        report(not ok and ("Refill error: "..tostring(err)) or (confirmed and "Refill resource change observed" or "Remote refill sent; no resource increase confirmed"))
-        return confirmed
+        if reached then
+            Farm.RefillReach=reached
+            print(("[SmoothHub][Refill] refilled from %d studs away (farthest rung that worked)"):format(reached))
+        end
+        report(not ok and ("Refill error: "..tostring(err))
+            or (reached and ("Refilled from %d studs away"):format(reached)
+            or ("No refill at any distance (tried %s studs)"):format(table.concat(tried,"/"))))
+        SH.Crumb("remote refill: "..(reached and ("ok at "..reached) or "no effect"))
+        return reached~=nil
     end
     local function DoRefill()
         local root=LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
@@ -8346,6 +8604,7 @@ do
             ValueChanged = function(self, value)
                 Cfg[key] = value and true or false
                 Save()
+                SH.Crumb("toggle " .. key .. " = " .. tostring(Cfg[key]))
                 if onChange then onChange(Cfg[key]) end
             end
         }), Cfg, key)
@@ -9661,8 +9920,13 @@ do
                     if not anyOn then for _, item in ipairs(PLAY_SET) do Cfg[item.key] = true end end
                 end
                 Save()
-                UiSync.Refresh() -- ให้สวิตช์ของแต่ละตัวขยับตาม
-                if Cfg.AutoClearWave then Farm.Fire("OnAutoClearWave", Cfg.AutoPlay) end -- เปิด Play = ปิด Auto Farm กันชนกัน
+                SH.Crumb("Auto Play = " .. tostring(Cfg.AutoPlay))
+                -- re-sync only the switches Auto Play owns. The old UiSync.Refresh() re-applied every control in the whole hub
+                -- (dozens of dropdowns/popups, each firing its own handler and file save) on every Auto Play click.
+                local keys = {}
+                for _, item in ipairs(PLAY_SET) do keys[#keys + 1] = item.key end
+                UiSync.RefreshKeys(Cfg, keys)
+                if Cfg.AutoClearWave then Farm.Fire("OnAutoClearWave", Cfg.AutoPlay) end -- Play on = Auto Farm off, so they don't collide
             end
         }), Cfg, "AutoPlay")
         local StatusRow = Form:Row()
@@ -9932,6 +10196,7 @@ do
             ValueChanged = function(self, value)
                 Cfg.AutoRefillWave = value and true or false
                 Save()
+                SH.Crumb("toggle AutoRefillWave = " .. tostring(Cfg.AutoRefillWave))
             end
         }), Cfg, "AutoRefillWave")
         local StatusRow = RefillForm:Row()
@@ -9962,6 +10227,7 @@ do
             ValueChanged = function(self, value)
                 Cfg.AutoReady = value and true or false
                 Save()
+                SH.Crumb("toggle AutoReady = " .. tostring(Cfg.AutoReady))
             end
         }), Cfg, "AutoReady")
         local SkipRow = ReadyForm:Row()
@@ -9971,6 +10237,7 @@ do
             ValueChanged = function(self, value)
                 Cfg.AutoVoteSkip = value and true or false
                 Save()
+                SH.Crumb("toggle AutoVoteSkip = " .. tostring(Cfg.AutoVoteSkip))
             end
         }), Cfg, "AutoVoteSkip")
     end)
@@ -9987,6 +10254,7 @@ do
             ValueChanged = function(self, value)
                 Cfg.AutoLeaveAtWave = value and true or false
                 Save()
+                SH.Crumb("toggle AutoLeaveAtWave = " .. tostring(Cfg.AutoLeaveAtWave))
             end
         }), Cfg, "AutoLeaveAtWave")
         local range = FARM_RANGES.LeaveAtWave
@@ -10026,6 +10294,7 @@ do
             ValueChanged = function(self, value)
                 Cfg.AutoLootCrate = value and true or false
                 Save()
+                SH.Crumb("toggle AutoLootCrate = " .. tostring(Cfg.AutoLootCrate))
             end
         }), Cfg, "AutoLootCrate")
         local StatusRow = LootForm:Row()
@@ -10171,15 +10440,16 @@ do
             ValueChanged = function(self, value)
                 Cfg.AutoClearWave = value and true or false
                 Save()
+                SH.Crumb("toggle AutoClearWave = " .. tostring(Cfg.AutoClearWave))
                 Farm.Fire("OnAutoClearWave", Cfg.AutoClearWave)
             end
         }), Cfg, "AutoClearWave")
         do
             local key = "ClearWaveRange"
             local range = FARM_RANGES[key]
-            local function titleFor(v) return "Attack Range ( " .. v .. " studs )" end
+            local function titleFor(v) return v >= 2000 and "Attack Range ( whole map )" or ("Attack Range ( " .. v .. " studs )") end
             local row = Form:Row()
-            local stack = row:Left():TitleStack({ Title = titleFor(Cfg[key]), Subtitle = "Only titans whose nape is within this distance of you are hit. Raise it if titans are not dying." })
+            local stack = row:Left():TitleStack({ Title = titleFor(Cfg[key]), Subtitle = "Only titans whose nape is within this distance of you are hit. Slide to the max (2000) for the whole map - no distance limit." })
             UiSync.Link(row:Right():Slider({
                 Minimum = range[1], Maximum = range[2], Value = Cfg[key],
                 ValueChanged = function(self, value)
@@ -10275,6 +10545,7 @@ do
         end
 
         function Farm.NpcAcquire(name)
+            SH.Crumb("NPC visit queued: " .. tostring(name))
             seq += 1
             local ticket = { name = name, prio = PRIORITY[name] or 9, seq = seq }
             queue[#queue + 1] = ticket
@@ -13491,7 +13762,7 @@ ConfigStore.ApplyHub(HubConfig, ConfigStore.AutoloadSnapshot())
 if SH.LegacyHub then ConfigStore.ApplyHub(HubConfig, { Hub = SH.LegacyHub }) end
 SH.SlashTrack(HubConfig,"Hub")
 SH.say("Settings loaded.")
-local AUTOEXEC_URL = "https://githubusercontent.smoothhubv1.workers.dev/raw/9949e6715b89f8c1d7b1/Attack-on-Titan-Revolution.lua"
+local AUTOEXEC_URL = "https://raw.githubusercontent.com/FakeTanqr/Smooth-Hub-AOT-R/refs/heads/main/test"
 UiSync.ReloadUrl = AUTOEXEC_URL
 local queueTeleport = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
 local AUTOEXEC_LOCK = "SmoothHub/AutoExec.lock"
