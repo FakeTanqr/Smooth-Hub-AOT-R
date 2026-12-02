@@ -115,6 +115,7 @@ local Cfg = {
     AutoHealInjuries = false,
     AutoUpgradeChar = false,
     AutoUpgradeBlades = false,
+    WaveRemoteUpgrades = true,   -- wave NPC upgrades (Cole / Lulu) by remote call instead of flying there and clicking
     UpgMaxHP = true,
     UpgRegen = true,
     UpgReplenish = false,
@@ -385,7 +386,7 @@ local function ApplyCfgData(data)
         "AutoSelect", "AutoJoin", "AutoSpin", "SpinUseDelay", "SpinShowList",
         "AutoClaimMain", "AutoClaimSide", "AutoClaimAchievements", "AutoClaimWeekly", "AutoClaimDaily", "AutoOpenPages", "AutoQuestThunder", "AutoQuestThunderR1", "AutoQuestThunderR2", "AutoQuestThunderR3",
         "AutoUpgradeBlade", "AutoUpgradeThunder", "AutoEquipThunder", "AutoEquipBlade",
-        "AutoBestGrade", "AutoBoostMission", "AutoCreateMission", "AutoStartMission", "AutoCreateRaid", "AutoStartRaid", "AutoCreateWave", "AutoStartWave", "AutoLootCrate", "AutoRefillWave", "AutoRollBlessing", "RollStopOnMatch", "AutoHealInjuries", "AutoUpgradeChar", "AutoUpgradeBlades", "UpgMaxHP", "UpgRegen", "UpgReplenish", "UpgRefills", "UpgRevive",
+        "AutoBestGrade", "AutoBoostMission", "AutoCreateMission", "AutoStartMission", "AutoCreateRaid", "AutoStartRaid", "AutoCreateWave", "AutoStartWave", "AutoLootCrate", "AutoRefillWave", "AutoRollBlessing", "RollStopOnMatch", "AutoHealInjuries", "AutoUpgradeChar", "AutoUpgradeBlades", "WaveRemoteUpgrades", "UpgMaxHP", "UpgRegen", "UpgReplenish", "UpgRefills", "UpgRevive",
         "AutoShop", "ShopPerk", "ShopArtifact", "ShopMemory", "ShopCrates", "ShopStar1", "ShopStar2", "ShopStar3", "ShopStar4", "ShopStar5",
         "ShopPerkStar1", "ShopPerkStar2", "ShopPerkStar3", "ShopPerkStar4", "ShopPerkStar5", "ShopArtifactStar1", "ShopArtifactStar2", "ShopArtifactStar3", "ShopArtifactStar4", "ShopArtifactStar5", "ShopMemoryStar1", "ShopMemoryStar2", "ShopMemoryStar3", "ShopMemoryStar4", "ShopMemoryStar5",
         "AutoGasRefill", "AutoFarm", "WaitForBoss", "AutoPlay", "AutoClearWave", "AutoFarmThunder", "AutoFarmSmart", "RefillEnabled", "RefillPickBlade", "RefillPickThunder", "SafeFarm", "AutoReload", "AutoRefillsBlade", "AutoRefillsThunder", "DamageMultiplier", "AutoFailSafe", "NoClip", "HitAllParts",
@@ -1282,11 +1283,15 @@ do
         end
     end
 end
-SH.SlashTrack(Cfg,"Cfg")
--- SlashTrack sets every boolean to false before restoring the save, so these farming rules are re-asserted here
-Cfg.NoClip = true          -- noclip is part of farming (applied whenever the farm is active)
-Cfg.HitAllParts = false    -- nape only: limbs are never sent
-if Cfg.ClearWaveRange == 300 then Cfg.ClearWaveRange = 2000 end   -- 300 was the old default; 2000 = whole map
+do
+    local hadWaveRemoteKey = type(SH.SlashSession.Cfg.WaveRemoteUpgrades) == "boolean"
+    SH.SlashTrack(Cfg,"Cfg")
+    -- SlashTrack sets every boolean to false before restoring the save, so these farming rules are re-asserted here
+    Cfg.NoClip = true          -- noclip is part of farming (applied whenever the farm is active)
+    Cfg.HitAllParts = false    -- nape only: limbs are never sent
+    if Cfg.ClearWaveRange == 300 then Cfg.ClearWaveRange = 2000 end   -- 300 was the old default; 2000 = whole map
+    if not hadWaveRemoteKey then Cfg.WaveRemoteUpgrades = true end    -- new switch: ON unless the user saved a choice
+end
 Cfg.JoinDelay = ClampDelay(Cfg.JoinDelay)
 Cfg.MissionJoinDelay = ClampDelay(Cfg.MissionJoinDelay)
 Cfg.RaidJoinDelay = ClampDelay(Cfg.RaidJoinDelay)
@@ -4661,7 +4666,15 @@ do
     -- clickable game/Roblox GUI under it, and only while (c) you are not typing, not holding the mouse, and your cursor is
     -- not on the hub. The cursor is put back where it was after every click. If no free point exists the click is skipped
     -- (the remote slash still runs) and the reason is shown in the Auto Farm status.
-    local M1 = { busy = false, last = 0, retryAt = 0, point = nil, rectsAt = 0, rects = {}, status = "idle", MARGIN = 36, MIN_GAP = 0.09 }
+    -- HOLD mode: the left button is pressed ONCE and kept down, so the game runs its own continuous hold-attack (the one that keeps
+    -- breaking blade segments) with no per-tick input spam. It is released the moment any of these is true: the farm is paused or
+    -- stopped, Thunder Spears are in use, blades are reloading, you are typing, the Roblox window lost focus, your real cursor is on
+    -- the hub, or a GUI opened under the click point. A watchdog checks that every M1.WATCH seconds, and the farm workers must keep
+    -- calling M1.Hold() (each call keeps the hold alive for M1.WANT_FOR seconds), so a stopped worker can never leave it stuck down.
+    -- M1.REPRESS is UNCALIBRATED: every that many seconds the button is released and pressed again for 30 ms, in case the game drops a
+    -- held button silently (stagger, respawn). Raise it, or set it huge, if you see the re-press disturb your swings.
+    local M1 = { held = nil, retryAt = 0, wantUntil = 0, point = nil, rectsAt = 0, rects = {}, status = "idle", focused = true, conns = {},
+        UIS = game:GetService("UserInputService"), MARGIN = 36, WANT_FOR = 0.6, REPRESS = 3.0, WATCH = 0.05 }
     Farm.M1 = M1
     function M1.ScreenRect(obj)
         local sg = obj:FindFirstAncestorOfClass("ScreenGui")
@@ -4742,49 +4755,109 @@ do
         M1.point = nil
         return nil, "no GUI-free spot on screen"
     end
-    function M1.Click()
+    function M1.OnHub(pos)
+        for _, r in ipairs(M1.HubRects()) do
+            if pos.X >= r[1] and pos.X <= r[3] and pos.Y >= r[2] and pos.Y <= r[4] then return true end
+        end
+        return false
+    end
+    function M1.PointFree(x, y)
+        for _, r in ipairs(M1.HubRects()) do
+            if x >= r[1] and x <= r[3] and y >= r[2] and y <= r[4] then return false end
+        end
+        return not M1.GuiBlocks(x, y)
+    end
+    function M1.Send(down, x, y)
+        pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, down, game, 1) end)
+    end
+    function M1.Release(why)
+        local h = M1.held
+        if not h then return end
+        M1.held = nil
+        M1.Send(false, h.x, h.y)
+        M1.status = why or "released"
+        M1.retryAt = os.clock() + 0.15
+        SH.Crumb("M1 released: " .. tostring(M1.status))
+    end
+    function M1.Press()
         local now = os.clock()
-        if M1.busy or now - M1.last < M1.MIN_GAP then return true end
         if now < M1.retryAt then return false end
-        local UIS = game:GetService("UserInputService")
         local function skip(why, retryIn)
             M1.status = why
             M1.retryAt = now + (retryIn or 0.25)
             return false
         end
-        if UIS:GetFocusedTextBox() then return skip("you are typing") end
-        if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return skip("mouse button held") end
-        local mouse = UIS:GetMouseLocation()
-        for _, r in ipairs(M1.HubRects()) do
-            if mouse.X >= r[1] and mouse.X <= r[3] and mouse.Y >= r[2] and mouse.Y <= r[4] then return skip("cursor is on the hub") end
-        end
+        if not FarmActive() then return skip("farm paused") end
+        if Cfg.AutoFarmThunder then return skip("Thunder Spears (no M1)") end
+        if Farm.BladesBusy and Farm.BladesBusy() then return skip("blades reloading") end
+        if not M1.focused then return skip("Roblox window not focused") end
+        if M1.UIS:GetFocusedTextBox() then return skip("you are typing") end
+        -- only checked while NOT holding: while we hold, the engine reports the button as pressed because of us
+        if M1.UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return skip("mouse button held") end
+        if M1.OnHub(M1.UIS:GetMouseLocation()) then return skip("cursor is on the hub") end
         local x, y, why = M1.Pick()
         if not x then return skip(why or "no free spot", 0.6) end
-        M1.busy, M1.last, M1.status = true, now, "ok"
-        task.spawn(function()
-            pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1) end)
-            task.wait(0.03)
-            pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1) end)
-            if UIS.MouseBehavior == Enum.MouseBehavior.Default then
-                pcall(function() VirtualInputManager:SendMouseMoveEvent(mouse.X, mouse.Y, game) end)
-            end
-            M1.busy = false
-        end)
+        M1.Send(true, x, y)
+        M1.held = { x = x, y = y, at = now }
+        M1.status = "holding"
+        SH.Crumb("M1 holding at " .. math.floor(x) .. "," .. math.floor(y))
         return true
     end
-    Farm.ClickM1 = M1.Click
+    -- called by the farm workers every tick: keeps / starts the hold
+    function M1.Hold()
+        M1.wantUntil = os.clock() + M1.WANT_FOR
+        if M1.held then return true end
+        return M1.Press()
+    end
+    M1.Click = M1.Hold   -- old name, still used by the workers' status text
+    Farm.ClickM1 = M1.Hold
+    pcall(function()
+        M1.conns[#M1.conns + 1] = M1.UIS.WindowFocused:Connect(function() M1.focused = true end)
+        M1.conns[#M1.conns + 1] = M1.UIS.WindowFocusReleased:Connect(function() M1.focused = false M1.Release("Roblox window not focused") end)
+    end)
+    task.spawn(function()
+        while Alive() do
+            task.wait(M1.WATCH)
+            local h = M1.held
+            if h then
+                local why
+                if os.clock() > M1.wantUntil then why = "idle (farm stopped asking)"
+                elseif not FarmActive() then why = "farm paused"
+                elseif Cfg.AutoFarmThunder then why = "Thunder Spears (no M1)"
+                elseif Farm.BladesBusy and Farm.BladesBusy() then why = "blades reloading"
+                elseif not M1.focused then why = "Roblox window not focused"
+                elseif M1.UIS:GetFocusedTextBox() then why = "you are typing"
+                elseif M1.OnHub(M1.UIS:GetMouseLocation()) then why = "cursor is on the hub"
+                elseif not M1.PointFree(h.x, h.y) then why = "a GUI opened under the click point" end
+                if why then
+                    M1.Release(why)
+                elseif os.clock() - h.at >= M1.REPRESS then
+                    M1.Send(false, h.x, h.y)
+                    task.wait(0.03)
+                    if M1.held == h then M1.Send(true, h.x, h.y) h.at = os.clock() end
+                end
+            end
+        end
+        M1.Release("script unloaded")
+        for _, c in ipairs(M1.conns) do pcall(function() c:Disconnect() end) end
+    end)
 
-    -- ---- nape-only guard -------------------------------------------------------------------------------------------
-    -- Our own slashes only ever carry a titan's Nape (OnlyNapes + NetPush). The real M1 click makes the GAME send its own
-    -- Hitboxes.Register for whatever its blade touched, so while a farm mode is on those calls are checked as well and
-    -- anything that is not a titan's Nape is dropped before it reaches the server. The check uses property reads only
-    -- (no method calls), so it cannot disturb the namecall state it runs inside. Installed once, when a farm mode first runs.
-    function Farm.EnsureNapeGuard()
-        if Farm.NapeGuardInstalled then return end
-        Farm.NapeGuardInstalled = true
+    -- ---- one __namecall hook, two jobs ---------------------------------------------------------------------------------
+    -- (1) nape-only guard: our own slashes only ever carry a titan's Nape. The real M1 hold makes the GAME send its own
+    --     Hitboxes.Register for whatever its blade touched, so while a farm mode is on those calls are checked as well and anything
+    --     that is not a titan's Nape is dropped before it reaches the server.
+    -- (2) remote tap: while Farm.Tap.on, the game's OWN FireServer / InvokeServer calls on ReplicatedStorage.Assets.Remotes are copied
+    --     into a ring buffer (Hitboxes / Spears / S_Skills / Attacks.Slash are skipped as noise). Farm.WR learns wave upgrade payloads from it.
+    -- Everything inside the hook uses property reads only (no method calls), so it cannot disturb the namecall state it runs in.
+    -- Installed once, the first time either job needs it.
+    Farm.Tap = { ring = {}, seq = 0, on = false, MAX = 80 }
+    function Farm.EnsureHook()
+        if Farm.HookState ~= nil then return Farm.HookState end
+        Farm.HookState = false
         if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
-            Farm.NapeGuard = "unavailable (executor has no hookmetamethod / getnamecallmethod)"
-            return
+            Farm.HookWhy = "executor has no hookmetamethod / getnamecallmethod"
+            Farm.NapeGuard = "unavailable (" .. Farm.HookWhy .. ")"
+            return false
         end
         local function IsNape(part)
             local ok, res = pcall(function()
@@ -4799,23 +4872,288 @@ do
             end)
             return ok and res == true
         end
+        local function InRemotes(self)
+            local ok, res = pcall(function()
+                if typeof(self) ~= "Instance" then return false end
+                local par = self.Parent
+                return par ~= nil and par.Name == "Remotes" and par.Parent ~= nil and par.Parent.Name == "Assets"
+            end)
+            return ok and res == true
+        end
+        local NOISE = { Hitboxes = true, Spears = true, S_Skills = true }
         local isOurs = type(checkcaller) == "function" and checkcaller or function() return false end
         local wrap = type(newcclosure) == "function" and newcclosure or function(f) return f end
+        local setMethod = type(setnamecallmethod) == "function" and setnamecallmethod or nil
         local old
         local ok, err = pcall(function()
             old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
                 local method = getnamecallmethod()
-                if method == "FireServer" and Alive() and (Cfg.AutoFarm or Cfg.AutoFarmThunder or Cfg.AutoClearWave) and not isOurs() then
+                if (method == "FireServer" or method == "InvokeServer") and Alive() and not isOurs() then
                     local a1, a2, a3 = ...
-                    if a1 == "Hitboxes" and a2 == "Register" and not IsNape(a3) then
+                    if method == "FireServer" and a1 == "Hitboxes" and a2 == "Register"
+                        and (Cfg.AutoFarm or Cfg.AutoFarmThunder or Cfg.AutoClearWave) and not IsNape(a3) then
                         Farm.NapeBlocked = (Farm.NapeBlocked or 0) + 1
                         return
+                    end
+                    local tap = Farm.Tap
+                    if tap.on and not NOISE[a1] and not (a1 == "Attacks" and a2 == "Slash") and InRemotes(self) then
+                        local seq = tap.seq + 1
+                        tap.seq = seq
+                        tap.ring[(seq - 1) % tap.MAX + 1] = { seq = seq, t = os.clock(), remote = self, kind = method, args = table.pack(...) }
+                        if setMethod then setMethod(method) end
                     end
                 end
                 return old(self, ...)
             end))
         end)
+        Farm.HookState = ok
+        Farm.HookWhy = (not ok) and tostring(err) or nil
         Farm.NapeGuard = ok and "active (non-nape hits from the game's own swings are dropped)" or ("failed: " .. tostring(err))
+        return ok
+    end
+    function Farm.EnsureNapeGuard() Farm.EnsureHook() end
+
+    -- ---- wave remote learner / replayer -----------------------------------------------------------------------------------
+    -- The wave NPC upgrades (Cole = character upgrades, Lulu = UPGRADE ALL) have no known remote payload in this script, and none is
+    -- invented here. Instead, every time the existing NPC visit buys something and the gold really drops, the game's own remote
+    -- calls made right after the click are captured from the tap above and stored under a label. Once a label has been seen twice
+    -- identically (or is a single call), later waves replay those exact calls instead of flying to the NPC and clicking. A replay is
+    -- trusted only after it has been seen to lower the gold; an unverified replay that does nothing falls back to the NPC visit and
+    -- disables itself for the session after two misses. Learned calls are kept per place version in SmoothHub/<id>/WaveRemotes.json.
+    do
+        local WR = { store = {}, session = { disabled = {} }, MIN_SEEN = 2, MAX_CALLS = 3, FILE = "WaveRemotes" }
+        Farm.WR = WR
+        function WR.PathOf(inst)
+            local names, cur = {}, inst
+            for _ = 1, 40 do
+                if cur == game then return names end
+                if not cur then return nil end
+                table.insert(names, 1, cur.Name)
+                cur = cur.Parent
+            end
+            return nil
+        end
+        function WR.Enc(v, depth)
+            local t = typeof(v)
+            if t == "string" or t == "boolean" then return v end
+            if t == "number" then
+                if v ~= v or v == math.huge or v == -math.huge then return nil, "bad number argument" end
+                return v
+            end
+            if t == "Instance" then
+                local p = WR.PathOf(v)
+                if not p then return nil, "instance argument outside the game tree" end
+                return { __path = p }
+            end
+            if t == "table" and depth < 3 then
+                local n, isArray = 0, true
+                for k in pairs(v) do
+                    n += 1
+                    if type(k) ~= "number" then isArray = false end
+                end
+                if isArray then for i = 1, n do if v[i] == nil then isArray = false break end end end
+                local out = {}
+                for k, x in pairs(v) do
+                    if not isArray and type(k) ~= "string" then return nil, "unsupported table key" end
+                    local e, why = WR.Enc(x, depth + 1)
+                    if e == nil then return nil, why or "nil inside a table argument" end
+                    out[k] = e
+                end
+                return out
+            end
+            return nil, "unsupported argument type " .. t
+        end
+        function WR.Dec(e)
+            if type(e) ~= "table" then return e end
+            if e.__path then
+                local cur = game
+                for _, name in ipairs(e.__path) do cur = cur and cur:FindFirstChild(name) end
+                if not cur then return nil, "instance not found: " .. table.concat(e.__path, ".") end
+                return cur
+            end
+            local out = {}
+            for k, x in pairs(e) do
+                local d, why = WR.Dec(x)
+                if d == nil then return nil, why end
+                out[k] = d
+            end
+            return out
+        end
+        function WR.EncCalls(entries)
+            local calls = {}
+            for _, e in ipairs(entries) do
+                local argv = {}
+                for i = 1, e.args.n do
+                    local enc, why = WR.Enc(e.args[i], 0)
+                    if enc == nil then return nil, why or "nil argument" end
+                    argv[i] = enc
+                end
+                calls[#calls + 1] = { remote = e.remote.Name, kind = e.kind, args = argv }
+            end
+            return calls
+        end
+        function WR.Save()
+            local data = { v = 1, place = game.PlaceId, ver = game.PlaceVersion, store = {} }
+            for label, rec in pairs(WR.store) do
+                data.store[label] = { calls = rec.calls, sig = rec.sig, seen = rec.seen, verified = rec.verified }
+            end
+            pcall(SettingsStore.Write, WR.FILE, data)
+        end
+        function WR.LoadSaved()
+            local d = SettingsStore.Load(WR.FILE)
+            if type(d) ~= "table" or d.v ~= 1 or d.place ~= game.PlaceId or d.ver ~= game.PlaceVersion or type(d.store) ~= "table" then return end
+            for label, rec in pairs(d.store) do
+                local good = type(label) == "string" and type(rec) == "table" and type(rec.sig) == "string" and type(rec.calls) == "table" and #rec.calls > 0
+                if good then
+                    for _, c in ipairs(rec.calls) do
+                        if type(c) ~= "table" or type(c.remote) ~= "string" or type(c.args) ~= "table"
+                            or (c.kind ~= "FireServer" and c.kind ~= "InvokeServer") then good = false break end
+                    end
+                end
+                if good then
+                    WR.store[label] = { calls = rec.calls, sig = rec.sig, seen = tonumber(rec.seen) or 1, verified = rec.verified == true, misses = 0 }
+                end
+            end
+        end
+        -- remote calls the game made after this mark (the sequence number of the tap right now)
+        function WR.Mark()
+            Farm.EnsureHook()
+            Farm.Tap.on = true
+            return Farm.Tap.seq
+        end
+        function WR.Since(mark)
+            local tap, out = Farm.Tap, {}
+            for s = (mark or tap.seq) + 1, tap.seq do
+                local e = tap.ring[(s - 1) % tap.MAX + 1]
+                if e and e.seq == s then out[#out + 1] = e end
+            end
+            return out
+        end
+        -- `effect` must be true only when the click really bought something (the button text changed / the gold dropped)
+        function WR.Learn(label, mark, effect)
+            if not effect then return false, "no confirmed effect" end
+            if Farm.HookState ~= true then return false, "hook unavailable" end
+            local entries = WR.Since(mark)
+            if #entries == 0 then return false, "no remote call seen" end
+            if #entries > WR.MAX_CALLS then return false, "too many calls (" .. #entries .. ") to tell which is the upgrade" end
+            local calls, why = WR.EncCalls(entries)
+            if not calls then return false, why end
+            local okS, sig = pcall(function() return HttpService:JSONEncode(calls) end)
+            if not okS then return false, "cannot serialise the call" end
+            local rec = WR.store[label]
+            if rec and rec.sig == sig then
+                rec.seen += 1
+            else
+                WR.store[label] = { calls = calls, sig = sig, seen = 1, verified = false, misses = 0 }
+            end
+            WR.Save()
+            return true
+        end
+        function WR.Ready(label)
+            local rec = WR.store[label]
+            if not rec or WR.session.disabled[label] then return false end
+            return rec.seen >= WR.MIN_SEEN or #rec.calls == 1
+        end
+        function WR.Fire(label)
+            local rec = WR.store[label]
+            if not rec then return false, "not learned" end
+            local assets = ReplicatedStorage:FindFirstChild("Assets")
+            local folder = assets and assets:FindFirstChild("Remotes")
+            if not folder then return false, "Remotes folder missing" end
+            for _, call in ipairs(rec.calls) do
+                local remote = folder:FindFirstChild(call.remote)
+                if not remote then return false, "remote " .. tostring(call.remote) .. " missing" end
+                local args = {}
+                for i, e in ipairs(call.args) do
+                    local d, why = WR.Dec(e)
+                    if d == nil then return false, why end
+                    args[i] = d
+                end
+                local n = #call.args
+                if call.kind == "FireServer" and remote:IsA("RemoteEvent") then
+                    if not pcall(remote.FireServer, remote, table.unpack(args, 1, n)) then return false, "FireServer failed" end
+                elseif call.kind == "InvokeServer" and remote:IsA("RemoteFunction") then
+                    local done, okCall = false, false
+                    task.spawn(function()
+                        okCall = pcall(remote.InvokeServer, remote, table.unpack(args, 1, n))
+                        done = true
+                    end)
+                    local t0 = os.clock()
+                    while not done and os.clock() - t0 < 6 do task.wait(0.05) end
+                    if not done then return false, "InvokeServer timed out" end
+                    if not okCall then return false, "InvokeServer failed" end
+                else
+                    return false, "remote type changed"
+                end
+            end
+            return true
+        end
+        -- one replay, judged by the HUD gold. returns "done" | "noeffect_trusted" | "noeffect" | "unavailable", detail
+        function WR.Try(label)
+            if Farm.NpcBusy then return "unavailable", "another NPC visit is running" end
+            if not WR.Ready(label) then return "unavailable", "not learned yet" end
+            local g0 = Farm.ReadGold and Farm.ReadGold()
+            if g0 == nil then return "unavailable", "gold is not readable, so a replay can't be verified" end
+            local ok, why = WR.Fire(label)
+            if not ok then return "unavailable", why end
+            local t0 = os.clock()
+            while os.clock() - t0 < 1.5 do
+                task.wait(0.15)
+                local g1 = Farm.ReadGold()
+                if g1 and g1 < g0 then
+                    local rec = WR.store[label]
+                    if rec then rec.verified, rec.misses = true, 0 end
+                    WR.Save()
+                    return "done", g0 - g1
+                end
+            end
+            local rec = WR.store[label]
+            if rec and rec.verified then return "noeffect_trusted" end
+            if rec then
+                rec.misses += 1
+                if rec.misses >= 2 then WR.session.disabled[label] = true end
+            end
+            return "noeffect"
+        end
+        function WR.Text(labels)
+            if not Cfg.WaveRemoteUpgrades then return "Off - using the NPC visit" end
+            if Farm.HookState == false then return "Unavailable (" .. tostring(Farm.HookWhy) .. ") - using the NPC visit" end
+            local parts = {}
+            for _, label in ipairs(type(labels) == "function" and labels() or labels) do
+                local rec = WR.store[label]
+                local short = (label:gsub("^.-:", ""))
+                if WR.session.disabled[label] then parts[#parts + 1] = short .. ": disabled (replay had no effect)"
+                elseif WR.Ready(label) then parts[#parts + 1] = short .. (rec.verified and ": remote ready (verified)" or ": remote ready (unverified)")
+                elseif rec then parts[#parts + 1] = short .. (": learned %d/%d"):format(rec.seen, WR.MIN_SEEN)
+                else parts[#parts + 1] = short .. ": not learned yet (next NPC visit teaches it)" end
+            end
+            return #parts > 0 and table.concat(parts, " | ") or "nothing selected"
+        end
+        function WR.AddUi(form, labels)
+            local row = form:Row()
+            row:Left():TitleStack({ Title = "Use Remote (no flying, no clicking)",
+                Subtitle = "Buys by sending the game's own upgrade call instead of visiting the NPC. It learns the call from the first NPC visits; until then the visit is used." })
+            UiSync.Link(row:Right():Toggle({
+                Value = Cfg.WaveRemoteUpgrades,
+                ValueChanged = function(self, value)
+                    Cfg.WaveRemoteUpgrades = value and true or false
+                    Save()
+                end
+            }), Cfg, "WaveRemoteUpgrades")
+            local srow = form:Row()
+            srow:Left():TitleStack({ Title = "Remote Status", Subtitle = "What was learned from the game's own upgrade calls." })
+            local lab = srow:Right():Label({ Text = "-" })
+            task.spawn(function()
+                local last
+                while Alive() do
+                    task.wait(1)
+                    local okT, t = pcall(WR.Text, labels)
+                    t = okT and t or "?"
+                    if t ~= last then last = t pcall(function() lab.Text = t end) end
+                end
+            end)
+        end
+        WR.LoadSaved()
     end
 
     task.spawn(function()
@@ -4860,7 +5198,7 @@ do
                     Cfg.AutoFarmThunder and "Spears" or "Blades",
                     #napes,
                     sent and "hit" or "not sent (ammo/remote/budget)",
-                    Cfg.AutoFarmThunder and "" or (m1 and " | M1" or (" | M1 off: " .. tostring(M1.status))))
+                    Cfg.AutoFarmThunder and "" or (m1 and (" | M1 " .. tostring(M1.status)) or (" | M1 off: " .. tostring(M1.status))))
                 B.Status = Farm.InputStatus
             end)
             if not ok then Farm.InputStatus = "Farm error: " .. tostring(err); B.Status = Farm.InputStatus; warn(Farm.InputStatus); task.wait(1) end
@@ -4933,7 +5271,7 @@ do
                                     local m1 = Farm.ClickM1 and Farm.ClickM1()
                                     Slash(list)
                                     Farm.ClearWaveStatus = ("Clearing: hitting %d titan(s) (%d alive)%s"):format(#list, alive,
-                                        (m1 and " | M1" or (" | M1 off: " .. tostring(Farm.M1 and Farm.M1.status or "n/a"))) .. " | " .. tostring(Farm.MoveStatus))
+                                        (m1 and (" | M1 " .. tostring(Farm.M1 and Farm.M1.status or "?")) or (" | M1 off: " .. tostring(Farm.M1 and Farm.M1.status or "n/a"))) .. " | " .. tostring(Farm.MoveStatus))
                                 end
                             else
                                 lastN = 0
@@ -5405,7 +5743,13 @@ do
         if reach and (reach ~= reach or reach <= 0 or reach > 500) then reach = nil end
         return at, reach
     end
-    local function RemoteRefill(station,need,report)
+    -- Refilling is a TIMED action in this game (the Swiftshot memory reads "Refilling your gas and blades is 25% faster", and the original
+    -- script waited up to 4 s for it). Leaving the station before it finishes cancels it, so a trip now stays pinned at the stand point
+    -- until the refill has settled (nothing needed any more AND gas no longer rising) or REFILL_CONFIRM_MAX seconds have passed.
+    local REFILL_CONFIRM_MAX = 6.0
+    local REFILL_SETTLE = 0.5
+    local function RemoteRefill(station,need,report,opts)
+        opts=opts or {}
         if remoteRefillBusy or os.clock()<remoteRefillNextAt then return false end
         if not station or not station.Parent then report("Refill station not replicated"); return false end
         local post
@@ -5416,7 +5760,9 @@ do
         local stationPos=PosOf(station)
         if not root or not stationPos then report("Waiting for character / station position"); return false end
         local refillsBefore=RefillsLeft()
-        if refillsBefore~=nil and refillsBefore<=0 then
+        -- missions: the "Refills" attribute is the number of refills you own, so 0 means do not leave your spot.
+        -- waves: not known to gate the tanks (Cole sells "Refills" there), so the trip is still made and the number is shown in the result.
+        if not opts.wave and refillsBefore~=nil and refillsBefore<=0 then
             remoteRefillNextAt=os.clock()+10
             report("No Refills left - not leaving your spot")
             return false
@@ -5427,18 +5773,13 @@ do
         local home=root.CFrame
         local pinned,pin=nil,nil
         local confirmed,moved,stand,reach=false,false,nil,nil
+        local elapsed,gasA,gasB=nil,nil,nil
         local ok,err=pcall(function()
             local refPos
             refPos,reach=Farm.RefillAnchor(station,stationPos)
             stand=Farm.RefillStand or (reach and math.max(4,reach*0.75)) or 10
             local before={ need=need(), gas=(ReadGas()), refills=RefillsLeft() }
-            local function Worked()
-                local now={ need=need(), gas=(ReadGas()), refills=RefillsLeft() }
-                if before.need and not now.need then return true end
-                if before.gas and now.gas and now.gas>before.gas then return true end
-                if before.refills and now.refills and now.refills<before.refills then return true end
-                return false
-            end
+            gasA=before.gas
             local toHome=home.Position-refPos
             if toHome.Magnitude>stand+0.5 then
                 local target=refPos+toHome.Unit*stand
@@ -5455,11 +5796,25 @@ do
                 task.wait(0.25) -- let the new position reach the server before asking
             end
             post:FireServer("Attacks","Reload",station)
-            local untilAt=os.clock()+1.5
-            while Alive() and os.clock()<untilAt do
-                if Worked() then confirmed=true return end
+            local firedAt=os.clock()
+            local firstSign,lastRise,lastGas=nil,firedAt,before.gas
+            while Alive() and os.clock()-firedAt<REFILL_CONFIRM_MAX do
+                local now={ need=need(), gas=(ReadGas()), refills=RefillsLeft() }
+                gasB=now.gas or gasB
+                local worked=(before.need and not now.need)
+                    or (before.gas and now.gas and now.gas>before.gas)
+                    or (before.refills and now.refills and now.refills<before.refills)
+                if worked then
+                    local t=os.clock()
+                    firstSign=firstSign or t
+                    if lastGas and now.gas and now.gas>lastGas+0.01 then lastRise=t end
+                    if now.gas then lastGas=now.gas end
+                    if not now.need and t-lastRise>=REFILL_SETTLE and t-firstSign>=REFILL_SETTLE then break end
+                end
                 task.wait(0.1)
             end
+            confirmed=firstSign~=nil
+            elapsed=os.clock()-firedAt
         end)
         -- one cleanup path, whatever happened above
         pinned=nil
@@ -5473,16 +5828,18 @@ do
         Farm.Refilling=false; remoteRefillBusy=false
         local standTxt=stand and ("%d"):format(math.floor(stand+0.5)) or "?"
         local reachTxt=reach and ("%d"):format(math.floor(reach+0.5)) or "unknown"
+        local refillsTxt=refillsBefore~=nil and tostring(refillsBefore) or "?"
         local message
         if not ok then
             message="Refill error: "..tostring(err)
         elseif confirmed then
             Farm.RefillStand=stand
-            message=moved and ("Refilled from %s studs (prompt reach %s)"):format(standTxt,reachTxt) or "Refilled without moving"
+            message=moved and ("Refilled from %s studs in %.1fs (prompt reach %s, Refills %s)"):format(standTxt,elapsed or 0,reachTxt,refillsTxt) or ("Refilled without moving in %.1fs"):format(elapsed or 0)
             print("[SmoothHub][Refill] "..message)
         else
             if stand then Farm.RefillStand=math.max(4,stand*0.6) end
-            message=("Not confirmed from %s studs (prompt reach %s) - next trip stands closer"):format(standTxt,reachTxt)
+            message=("Not confirmed after %.1fs from %s studs (prompt reach %s, Refills %s, gas %s->%s) - next trip stands closer"):format(
+                elapsed or 0,standTxt,reachTxt,refillsTxt,gasA and tostring(math.floor(gasA)) or "?",gasB and tostring(math.floor(gasB)) or "?")
         end
         report(message)
         SH.Crumb("remote refill: "..message)
@@ -5572,7 +5929,7 @@ do
             local pos=st.Parent and PosOf(st)
             if pos then local d=(pos-root.Position).Magnitude; if d<best then station,best=st,d end end
         end
-        return RemoteRefill(station,WaveNeed,function(message) WaveStatus=message end)
+        return RemoteRefill(station,WaveNeed,function(message) WaveStatus=message end,{wave=true})
     end
     task.spawn(function()
         while Alive() do
@@ -11994,6 +12351,13 @@ do
             end)
         end
 
+        Farm.WR.AddUi(UpgForm, function()
+            local list = {}
+            for _, c in ipairs(CARDS) do
+                if Cfg[c.key] then list[#list + 1] = "Cole:" .. c.key end
+            end
+            return list
+        end)
         local StatusRow = UpgForm:Row()
         StatusRow:Left():TitleStack({ Title = "Upgrade Status", Subtitle = "Current action..." })
         local UpgStatusLabel = StatusRow:Right():Label({ Text = "Off" })
@@ -12220,6 +12584,7 @@ do
                 local before = Clean(btn):lower()
                 if before:match("^max") then return bought, "max" end
                 SetStatus(("Buying %s %s"):format(card.name, before))
+                local mark = Farm.WR and Farm.WR.Mark()
                 ClickObj(ButtonFor(btn), tries + 1)
                 task.wait(0.8)
                 local scope2 = PanelScope()
@@ -12229,6 +12594,7 @@ do
                 if after ~= before then
                     bought += 1
                     tries = 0
+                    if Farm.WR then Farm.WR.Learn("Cole:" .. card.key, mark, true) end
                 else
                     tries += 1
                     if tries >= 3 then return bought, "gold" end
@@ -12243,8 +12609,47 @@ do
             local ctl = Farm.Toggles and Farm.Toggles[key]
             if ctl then pcall(function() ctl.Value = value end) end
         end
+        -- remote pass: when every selected card has a learned call, buy by replaying it - no NPC visit, no flying, no clicks.
+        -- returns true, total, noGoldList when it handled everything, or false, reason when the NPC visit has to run instead.
+        local function RemotePass()
+            if not (Cfg.WaveRemoteUpgrades and Farm.WR) then return false, "remote mode is off" end
+            local picked = {}
+            for _, c in ipairs(CARDS) do
+                if Cfg[c.key] then picked[#picked + 1] = c end
+            end
+            if #picked == 0 then return false, "nothing selected" end
+            for _, c in ipairs(picked) do
+                if not Farm.WR.Ready("Cole:" .. c.key) then return false, "still learning " .. c.name end
+            end
+            local total, noGold = 0, {}
+            for _, c in ipairs(picked) do
+                local bought = 0
+                for _ = 1, 30 do
+                    local res = Farm.WR.Try("Cole:" .. c.key)
+                    if res == "done" then bought += 1
+                    elseif res == "noeffect_trusted" then break          -- verified call, nothing bought: no gold, or the card is maxed
+                    else return false, "replay for " .. c.name .. " is not confirmed (" .. res .. ")" end
+                end
+                total += bought
+                if bought == 0 then noGold[#noGold + 1] = c.name end
+            end
+            return true, total, noGold
+        end
         local function RunUpgrade()
             if upgrading then return false end
+            do
+                local handled, total, noGold = RemotePass()
+                if handled then
+                    if #noGold > 0 then
+                        Farm.GoldFail("Character")
+                        SetStatus(("Remote: bought %d. Nothing bought for: %s (gold or maxed)"):format(total, table.concat(noGold, ", ")))
+                    else
+                        SetStatus(("Done (remote): bought %d upgrade(s)"):format(total))
+                    end
+                    return true
+                end
+                if Cfg.WaveRemoteUpgrades then SetStatus("Remote not ready (" .. tostring(total) .. ") - using the NPC visit") end
+            end
             Farm.NpcAcquire("Character") -- ต่อคิวตามลำดับความสำคัญ
             upgrading = true
             local wasFarm, wasThunder = Cfg.AutoFarm, Cfg.AutoFarmThunder
@@ -12383,6 +12788,7 @@ do
                 Save()
             end
         }), Cfg, "AutoUpgradeBlades")
+        Farm.WR.AddUi(BladeForm, { "Lulu:UpgradeAll" })
         local StatusRow = BladeForm:Row()
         StatusRow:Left():TitleStack({ Title = "Blade Upgrade Status", Subtitle = "Current action..." })
         local BladeStatusLabel = StatusRow:Right():Label({ Text = "Off" })
@@ -12581,8 +12987,36 @@ do
             local ctl = Farm.Toggles and Farm.Toggles[key]
             if ctl then pcall(function() ctl.Value = value end) end
         end
+        -- remote pass: replay the learned UPGRADE ALL call - no NPC visit, no flying, no clicks.
+        -- returns true, count when handled (count 0 = verified call but nothing affordable), or false, reason to run the NPC visit.
+        local function RemotePass()
+            if not (Cfg.WaveRemoteUpgrades and Farm.WR) then return false, "remote mode is off" end
+            if not Farm.WR.Ready("Lulu:UpgradeAll") then return false, "still learning UPGRADE ALL" end
+            local n = 0
+            for _ = 1, 4 do
+                local res = Farm.WR.Try("Lulu:UpgradeAll")
+                if res == "done" then n += 1
+                elseif res == "noeffect_trusted" then break
+                elseif n == 0 then return false, "replay is not confirmed (" .. res .. ")"
+                else break end
+            end
+            return true, n
+        end
         local function RunUpgrade()
             if working then return false end
+            do
+                local handled, n = RemotePass()
+                if handled then
+                    if n == 0 then
+                        Farm.GoldFail("Blades")
+                        SetStatus("Remote: nothing bought (not enough gold)")
+                    else
+                        SetStatus(("Done (remote): UPGRADE ALL x%d"):format(n))
+                    end
+                    return true
+                end
+                if Cfg.WaveRemoteUpgrades then SetStatus("Remote not ready (" .. tostring(n) .. ") - using the NPC visit") end
+            end
             Farm.NpcAcquire("Blades") -- ต่อคิวตามลำดับความสำคัญ
             working = true
             local wasFarm, wasThunder = Cfg.AutoFarm, Cfg.AutoFarmThunder
@@ -12598,8 +13032,12 @@ do
                     local lbl = UpgradeAllLabel()
                     if not lbl then error("UPGRADE ALL button not found", 0) end
                     SetStatus(("Pressing UPGRADE ALL (%d/2)"):format(attempt))
+                    local mark = Farm.WR and Farm.WR.Mark()
+                    local g0 = Farm.ReadGold()
                     ClickObj(ButtonFor(lbl), attempt)
                     task.wait(1)
+                    local g1 = Farm.ReadGold()
+                    if Farm.WR then Farm.WR.Learn("Lulu:UpgradeAll", mark, g0 ~= nil and g1 ~= nil and g1 < g0) end
                 end
                 SetStatus("Done: pressed UPGRADE ALL")
             end)
