@@ -1,7 +1,9 @@
--- Eze Hub | Volleyball (VB) | v2.0.0  -- ONE BUTTON: Auto Spike
+-- Eze Hub | Volleyball (VB) | v2.1.0  -- Auto Spike + Auto Dive, both ON by default
 --
 -- With Auto Spike ON it does everything:
---   * swings the instant the game says the contact is ideal (green cross / reticleIdeal)
+--   * swings at YOUR highest point where the ball is still in spike reach (v2.1.0), the green
+--     cross is only the fallback when no prediction is possible
+--   * Auto Dive (v2.1.0): dives the same frame the ball is predicted to land near you, out of reach
 --   * never does an underhand serve
 --   * auto-tosses the serve ball after 2s, so you only have to jump
 --   * silently aims every spike / jump serve at the spot FARTHEST from the defenders that is
@@ -13,8 +15,8 @@
 -- facing is re-applied right before the game reads it, and every Input remote call is logged
 -- so "why didn't it aim" always has an answer (Misc > Copy Debug Info).
 
-local VERSION = "2.0.0"
-local CFG_FILE = "vb_hub_cfg_v2.json"
+local VERSION = "2.1.0"
+local CFG_FILE = "vb_hub_cfg_v21.json" -- new file so the ON defaults apply
 local DUMP_FILE = "vb_hub_debug.txt"
 local LIB_CACHE = "vb_hub_ui_cache.lua"
 local LIB_URLS = {
@@ -111,7 +113,8 @@ local function main()
 	-- (Unload first, edit, re-execute).
 	-- -----------------------------------------------------------------------
 	local DEFAULTS = {
-		autoSpike = false,
+		autoSpike = true,
+		autoDive = true,
 		autoToss = true,     -- auto-toss the serve ball
 		tossDelay = 2,       -- seconds in the serve position before the toss
 		tossHold = 1.2,      -- max seconds the toss input is held (toss-on-release / charge designs)
@@ -124,6 +127,11 @@ local function main()
 		curve = false,       -- curve shots into the target (needs the Curve trait)
 		curveWidth = 10,
 		curveBack = 12,
+		reachMargin = 0.3,  -- studs kept inside the spike reach box (uncalibrated)
+		swingLead = 0,      -- seconds to swing before the predicted best contact (uncalibrated)
+		diveWindow = 0.45,  -- dive when the ball lands within this many seconds (uncalibrated)
+		diveExtra = 1.5,    -- studs beyond Config.Hit.DiveReachH still worth a dive (uncalibrated)
+		diveCooldown = 1,   -- seconds between dive attempts
 	}
 	local LIMITS = {
 		tossDelay = { 0, 10 },
@@ -135,6 +143,11 @@ local function main()
 		anticipate = { 0, 0.15 },
 		curveWidth = { 2, 20 },
 		curveBack = { 4, 30 },
+		reachMargin = { 0, 1.5 },
+		swingLead = { 0, 0.2 },
+		diveWindow = { 0.1, 1 },
+		diveExtra = { 0, 4 },
+		diveCooldown = { 0.3, 3 },
 	}
 
 	local function sanitize(key, v)
@@ -386,36 +399,96 @@ local function main()
 	if okBind then onUnload(function() pcall(function() RunService:UnbindFromRenderStep(RS_NAME) end) end) end
 
 	-- -----------------------------------------------------------------------
-	-- Auto spike: swing the moment the game says the contact is ideal.
+	-- Ball + body prediction (shared by auto spike and auto dive)
+	-- Ball: game trajectory (BallInfo.traj, then BallView view traj) through BallMath.PosAt,
+	-- else a ballistic fit of the ball part (needs Config.Ball.Gravity).
+	-- Body: root height as a ballistic arc with gravity measured from your own jumps.
+	-- -----------------------------------------------------------------------
+	local BV
+	do
+		local m = VBClient:FindFirstChild("BallView")
+		if m then
+			local ok, r = pcall(require, m)
+			if ok and type(r) == "table" then BV = r end
+		end
+	end
+	local function finite(v)
+		return v == v and v > -1e6 and v < 1e6
+	end
+	local function finiteV(p)
+		return typeof(p) == "Vector3" and finite(p.X) and finite(p.Y) and finite(p.Z)
+	end
+	local function myView()
+		if not BV or type(BV.Views) ~= "table" then return nil end
+		local v = BV.Views[BV.MyMatchId]
+		return type(v) == "table" and v or nil
+	end
+	local ballFit = { part = nil, p = nil, t = 0, v = nil }
+	-- returns posAt(dt) (seconds from now), source name; or nil, reason
+	local function ballPredictor(bi)
+		local view = myView()
+		local traj = type(bi) == "table" and type(bi.traj) == "table" and bi.traj or nil
+		if not traj and view and type(view.traj) == "table" then traj = view.traj end
+		if traj then
+			local T = workspace:GetServerTimeNow()
+			local ok, p = pcall(BallMath.PosAt, traj, T)
+			if ok and finiteV(p) then
+				return function(dt)
+					local ok2, q = pcall(BallMath.PosAt, traj, T + dt)
+					if ok2 and finiteV(q) then return q end
+					return nil
+				end, "traj"
+			end
+		end
+		local ball = view and view.ball
+		local g = type(Config.Ball) == "table" and tonumber(Config.Ball.Gravity) or nil
+		if typeof(ball) ~= "Instance" or not ball:IsA("BasePart") or not ball.Parent then return nil, "no ball" end
+		if not g then return nil, "no traj and Config.Ball.Gravity missing" end
+		local now, p = os.clock(), ball.Position
+		if ballFit.part ~= ball or not ballFit.p or now - ballFit.t > 0.25 then
+			ballFit.part, ballFit.p, ballFit.t, ballFit.v = ball, p, now, nil
+			return nil, "fitting ball"
+		end
+		local dtS = now - ballFit.t
+		if dtS > 1e-3 then
+			ballFit.v = (p - ballFit.p) / dtS
+			ballFit.p, ballFit.t = p, now
+		end
+		local v = ballFit.v
+		if not finiteV(v) then return nil, "fitting ball" end
+		return function(dt)
+			return Vector3.new(p.X + v.X * dt, p.Y + v.Y * dt - 0.5 * g * dt * dt, p.Z + v.Z * dt)
+		end, "ball fit"
+	end
+	local bodyG = workspace.Gravity
+	local standY = nil -- root height above the court floor while standing (learned in "ground" mode)
+	local lastVy, lastVyT = nil, 0
+	local function measureBodyG(root, airborne)
+		local now, vy = os.clock(), root.AssemblyLinearVelocity.Y
+		if airborne and lastVy and now - lastVyT > 1e-3 and now - lastVyT < 0.1 then
+			local a = -(vy - lastVy) / (now - lastVyT)
+			if a > 20 and a < 600 then bodyG = bodyG + (a - bodyG) * 0.15 end
+		end
+		lastVy, lastVyT = vy, now
+	end
+	local function inBox(rel, rH, lo, hi, m)
+		return Vector3.new(rel.X, 0, rel.Z).Magnitude <= rH - m and rel.Y >= lo + m and rel.Y <= hi - m
+	end
+
+	-- -----------------------------------------------------------------------
+	-- Auto spike: swing at YOUR highest point where the ball is still in reach.
+	-- Every frame it simulates the next HORIZON seconds of your jump arc and the ball, finds the
+	-- moment your root is highest while the ball is inside the spike reach box, and swings
+	-- right then (minus swingLead). If the ball is in reach at your apex, that is the apex.
+	-- The green cross (reticleIdeal) only decides the swing when no prediction is possible or the
+	-- prediction says the ball is never reachable (then the game knows better than our box).
 	-- NEVER swings in the serve-toss state (that would be the underhand serve).
 	-- -----------------------------------------------------------------------
+	local HORIZON, STEP = 1.2, 1 / 120
 	local swung, swingTime, tries, peak = false, 0, 0, 0
-	local samp = { n = 0, t = { 0, 0, 0 }, c = { 0, 0, 0 } }
-
-	local function pushSample(t, c)
-		local st, sc = samp.t, samp.c
-		st[1], st[2], st[3] = st[2], st[3], t
-		sc[1], sc[2], sc[3] = sc[2], sc[3], c
-		samp.n = math.min(samp.n + 1, 3)
-	end
-	local function timeToPeak()
-		if samp.n < 3 then return nil end
-		local t, c = samp.t, samp.c
-		local dt1, dt2 = t[2] - t[1], t[3] - t[2]
-		if dt1 <= 1e-4 or dt2 <= 1e-4 then return nil end
-		local s1, s2 = (c[2] - c[1]) / dt1, (c[3] - c[2]) / dt2
-		if s2 <= 0 then return nil end
-		local acc = (s2 - s1) / ((dt1 + dt2) / 2)
-		if acc >= 0 then return nil end
-		local tp = s2 / -acc
-		return tp, c[3] + s2 * tp / 2
-	end
-
 	local function resetSwing()
 		swung, tries, peak = false, 0, 0
-		samp.n = 0
 	end
-
 	local function swing(why)
 		swung = true
 		swingTime = os.clock()
@@ -428,52 +501,181 @@ local function main()
 			pcall(IC.PrimaryUp) -- always release, even if the press errored
 		end)
 	end
-
+	-- best contact: returns dt, rootHeightAboveFloor, reachNow; or nil
+	local function bestContact(posAt, root, floorY, serve)
+		local H = Config.Hit
+		if type(H) ~= "table" then return nil end
+		local rH = serve and H.JumpServeReachH or H.SpikeReachH
+		local lo = serve and H.JumpServeLow or H.SpikeLow
+		local hi = serve and H.JumpServeHigh or H.SpikeHigh
+		if type(rH) ~= "number" or type(lo) ~= "number" or type(hi) ~= "number" then return nil end
+		local m = cfg.reachMargin
+		local rp, rv = root.Position, root.AssemblyLinearVelocity
+		local bestDt, bestY, reachNow, anyReach = nil, -math.huge, false, false
+		local dt = 0
+		while dt <= HORIZON do
+			local b = posAt(dt)
+			if not b then break end
+			local y = rp.Y + rv.Y * dt - 0.5 * bodyG * dt * dt
+			if y < floorY + (standY or 2) then break end -- you have landed
+			local body = Vector3.new(rp.X + rv.X * dt, y, rp.Z + rv.Z * dt)
+			if inBox(b - body, rH, lo, hi, m) then
+				anyReach = true
+				if dt == 0 then reachNow = true end
+				if y > bestY + 0.01 then bestDt, bestY = dt, y end
+			elseif anyReach and bestDt then
+				break -- ball left the box; later re-entries would be a different contact
+			end
+			dt += STEP
+		end
+		if not bestDt then return nil end
+		return bestDt, bestY - floorY - (standY or 0), reachNow
+	end
 	safeConnect(RunService.Heartbeat, "swing", function()
-		if not cfg.autoSpike or not IC.Enabled then resetSwing() return end
+		local root = getRoot()
 		local mode = IC.GetMode and IC.GetMode()
+		if root then measureBodyG(root, mode == "air" or mode == "serveAir") end
+		if root and mode == "ground" and IC.Match and typeof(IC.Match.origin) == "Vector3" then
+			local h = root.Position.Y - IC.Match.origin.Y
+			if h > 0 and h < 8 and math.abs(root.AssemblyLinearVelocity.Y) < 0.5 then standY = h end
+		end
+		if not cfg.autoSpike or not IC.Enabled then resetSwing() return end
 		if mode == "serveToss" then return end -- never the underhand serve
 		if mode ~= "air" and mode ~= "serveAir" then resetSwing() return end
-
 		local ok, bi = pcall(IC.BallInfo)
-		if not ok or type(bi) ~= "table" then return end
-		local ideal = bi.reticleIdeal == true
-		local close = tonumber(bi.reticleCloseness) or 0
+		if not ok or type(bi) ~= "table" then bi = nil end
+		local ideal = bi and bi.reticleIdeal == true
+		local close = bi and tonumber(bi.reticleCloseness) or 0
+		local M = IC.Match
+		local floorY = M and typeof(M.origin) == "Vector3" and M.origin.Y or nil
+
+		local posAt, src
+		if bi or mode == "serveAir" then posAt, src = ballPredictor(bi or {}) end
+		if mode == "serveAir" and not (bi and type(bi.traj) == "table") and type(IC._lastTossTraj) == "table" then
+			local T = workspace:GetServerTimeNow()
+			local traj = IC._lastTossTraj
+			posAt = function(d)
+				local ok2, q = pcall(BallMath.PosAt, traj, T + d)
+				if ok2 and finiteV(q) then return q end
+				return nil
+			end
+			src = "toss traj"
+		end
+		local dt, hgt, reachNow
+		if posAt and root and floorY then
+			dt, hgt, reachNow = bestContact(posAt, root, floorY, mode == "serveAir")
+		end
+		S.predict = dt and string.format("%s: best contact in %.2fs, %.2f studs above standing", src, dt, hgt)
+			or ((src or "no ball source") .. ": ball not reachable on this arc")
 
 		if swung then
-			-- the window is still open and nothing happened: swing again
-			if ideal and tries < MAX_TRIES and os.clock() - swingTime > RETRY_AFTER then swing("ideal") end
+			-- nothing registered: swing again while the ball is still reachable
+			if (reachNow or ideal) and tries < MAX_TRIES and os.clock() - swingTime > RETRY_AFTER then
+				swing("retry")
+			end
 			return
 		end
-		pushSample(os.clock(), close)
-
-		if ideal then swing("ideal") return end
-
-		-- Fallbacks, only when the game does not flag "ideal": peak passed, or about to peak.
-		local ready = peak >= cfg.minCloseness and close < peak - PEAK_DROP
-		local why = "peak passed"
-		if not ready and cfg.anticipate > 0 then
-			local tp, est = timeToPeak()
-			if tp and tp <= cfg.anticipate and est >= cfg.minCloseness then ready, why = true, "peak anticipated" end
-		end
-
-		if mode == "serveAir" then
-			local root = getRoot()
-			local traj = bi.traj or IC._lastTossTraj
-			local H = Config.Hit
-			if not root or not traj or not H then return end
-			local now = workspace:GetServerTimeNow()
-			local function inReach(t)
-				local r = BallMath.PosAt(traj, t) - root.Position
-				return Vector3.new(r.X, 0, r.Z).Magnitude <= H.JumpServeReachH
-					and r.Y >= H.JumpServeLow and r.Y <= H.JumpServeHigh
+		if dt then
+			if dt <= cfg.swingLead + STEP then
+				swing(string.format("peak contact (+%.2f studs, %s)", hgt, src))
 			end
-			if not inReach(now) then return end
-			if not ready and not inReach(now + LOOKAHEAD) then ready, why = true, "leaving reach" end
+			return
 		end
-
-		if ready then swing(why) end
+		-- No predicted contact. Trust the game's green cross, else the old closeness fallback.
+		if ideal then swing("green cross (no prediction)") return end
+		if not posAt and peak >= cfg.minCloseness and close < peak - PEAK_DROP then
+			swing("closeness peak passed (no prediction)")
+		end
 		if close > peak then peak = close end
+	end)
+
+	-- -----------------------------------------------------------------------
+	-- Auto dive: zero reaction delay. The frame the ball's predicted path lands on our half,
+	-- in court, close enough for a dive and NOT passing through your normal reach, it faces the
+	-- landing spot and presses the game's own dive key (resolved from Config.DefaultPCKeybinds).
+	-- -----------------------------------------------------------------------
+	local VIM
+	pcall(function() VIM = game:GetService("VirtualInputManager") end)
+	local diveKey, diveKeyName = nil, "unresolved"
+	do
+		local kb = Config.DefaultPCKeybinds
+		if type(kb) == "table" then
+			for k, v in pairs(kb) do
+				if type(k) == "string" and string.find(string.lower(k), "dive", 1, true) then
+					if typeof(v) == "EnumItem" and v.EnumType == Enum.KeyCode then
+						diveKey = v
+					elseif type(v) == "string" then
+						local ok, kc = pcall(function() return Enum.KeyCode[v] end)
+						if ok then diveKey = kc end
+					end
+					if diveKey then diveKeyName = k .. " = " .. diveKey.Name break end
+				end
+			end
+			if not diveKey then diveKeyName = "no *dive* key in Config.DefaultPCKeybinds" end
+		else
+			diveKeyName = "Config.DefaultPCKeybinds missing"
+		end
+	end
+	S.diveStatus = (diveKey and VIM) and "ready (" .. diveKeyName .. ")"
+		or ("DISABLED - " .. (VIM and diveKeyName or "VirtualInputManager unavailable"))
+	S.dives = 0
+	local lastDiveTry = -10
+	local function pressDive(dir, root)
+		lastDiveTry = os.clock()
+		S.dives += 1
+		local before = IC._lastDive
+		root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
+		local hum = root.Parent and root.Parent:FindFirstChildOfClass("Humanoid")
+		if hum then hum:Move(dir, false) end
+		task.spawn(function()
+			pcall(function() VIM:SendKeyEvent(true, diveKey, false, game) end)
+			task.wait()
+			pcall(function() VIM:SendKeyEvent(false, diveKey, false, game) end)
+			task.wait(0.15)
+			if type(before) == "number" and IC._lastDive ~= before then
+				S.diveStatus = "dove (confirmed by game)"
+			elseif type(before) == "number" then
+				S.diveStatus = "dive key sent, game did not dive (cooldown / locked?)"
+			else
+				S.diveStatus = "dive key sent"
+			end
+		end)
+	end
+	safeConnect(RunService.Heartbeat, "dive", function()
+		if not cfg.autoDive or not diveKey or not VIM or not IC.Enabled or IC.Serving then return end
+		if os.clock() - lastDiveTry < cfg.diveCooldown then return end
+		if (IC.GetMode and IC.GetMode()) ~= "ground" then return end
+		local root = getRoot()
+		local M, o, side, depth, hw = geo(root)
+		if not M or not root then return end
+		local H = Config.Hit
+		if type(H) ~= "table" or type(H.DiveReachH) ~= "number" or type(H.ReachH) ~= "number" then return end
+		local ok, bi = pcall(IC.BallInfo)
+		local posAt = ballPredictor(ok and type(bi) == "table" and bi or {})
+		if not posAt then return end
+		local radius = tonumber(Config.BallRadius) or 1.25
+		local groundY = o.Y + radius
+		local rp = root.Position
+		local land, landDt, passesReach = nil, nil, false
+		local prevY
+		local dt = 0
+		while dt <= 2 do
+			local b = posAt(dt)
+			if not b then return end
+			if prevY and b.Y > prevY and dt < 0.1 then return end -- still rising: too early to call
+			prevY = b.Y
+			if inBox(b - rp, H.ReachH, H.ReachLow or -3.25, H.ReachHigh or 3.1, 0) then passesReach = true break end
+			if b.Y <= groundY then land, landDt = b, dt break end
+			dt += 1 / 60
+		end
+		if passesReach or not land or landDt > cfg.diveWindow then return end
+		local dx, dz = land.X - o.X, land.Z - o.Z
+		if dx * side >= 0 then return end -- lands on the enemy half
+		if math.abs(dx) > depth or math.abs(dz) > hw then return end -- lands out
+		local flat = Vector3.new(land.X - rp.X, 0, land.Z - rp.Z)
+		local dist = flat.Magnitude
+		if dist < 0.5 or dist > H.DiveReachH + cfg.diveExtra then return end
+		pressDive(flat.Unit, root)
 	end)
 
 	-- -----------------------------------------------------------------------
@@ -670,6 +872,7 @@ local function main()
 		add("side source: " .. S.sideSrc .. " | target: " .. S.lastSpot)
 		add("last error: " .. S.lastErr)
 		add("toss: " .. S.tossStatus .. " | swing: " .. S.swingWhy .. " | aim: " .. S.aimStatus)
+		add("predict: " .. tostring(S.predict) .. " | dive: " .. tostring(S.diveStatus) .. " | bodyG: " .. string.format("%.1f", bodyG))
 		add("")
 		add("== IC.Match ==")
 		local M = IC.Match
@@ -791,12 +994,24 @@ local function main()
 			end
 		end,
 	})
-	main_:Label({ name = "ON = everything: swings the moment the game shows the green cross, never underhand serves, auto-tosses the serve after 2s (you just jump), and aims at the spot farthest from the defenders and hardest to reach." })
+	main_:Label({ name = "ON = swings at your highest point that still reaches the ball, never underhand serves, auto-tosses the serve after 2s (you just jump), and aims at the spot farthest from the defenders and hardest to reach." })
+	main_:Toggle({
+		name = "Auto Dive",
+		default = cfg.autoDive,
+		Callback = function(v)
+			if type(v) == "boolean" and cfg.autoDive ~= v then
+				cfg.autoDive = v
+				saveCfg()
+			end
+		end,
+	})
 
 	local st = tab:Section({ name = "Status", side = "right" })
 	liveLabel(st, function() return "Target: " .. S.lastSpot end)
 	liveLabel(st, function() return "Aim: " .. S.aimStatus end)
 	liveLabel(st, function() return "Swing: " .. S.swingWhy end)
+	liveLabel(st, function() return "Prediction: " .. (S.predict or "-") end)
+	liveLabel(st, function() return "Dive: " .. S.diveStatus .. "  |  dives: " .. S.dives end)
 	liveLabel(st, function() return "Serve toss: " .. S.tossStatus end)
 	liveLabel(st, function() return "Last ball landed: " .. S.lastLand end)
 	liveLabel(st, function()
